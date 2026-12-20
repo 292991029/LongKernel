@@ -1,0 +1,17 @@
+{
+  "disk": "blank",
+  "cases": [
+    {
+      "name": "missing-flush",
+      "tasks": [{"arg": 0}, {"arg": 1, "parked": 1}],
+      "actions": [{"advance": 1}, {"advance": 1}, {"crash": 2}, {"start": 2}, {"advance": 2}, {"advance": 2}, {"advance": 2}],
+      "goal": {"kind": "exit", "task": 2, "value": 99}
+    },
+    {
+      "name": "ordered-flush",
+      "tasks": [{"arg": 2}, {"arg": 1, "parked": 1}],
+      "actions": [{"advance": 1}, {"advance": 1}, {"advance": 1}, {"crash": 1}, {"start": 2}, {"advance": 2}, {"advance": 2}, {"advance": 2}],
+      "goal": {"kind": "exit", "task": 2, "value": 0}
+    }
+  ]
+}

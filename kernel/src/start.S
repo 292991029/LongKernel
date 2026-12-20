@@ -210,6 +210,7 @@ m_ipi_trap:
     lui t2, 0x2000
     add t2, t2, t1
     sw zero, 0(t2)
+    fence io, rw
     csrsi mip, 2
     ld t1, 0(t0)
     ld t2, 8(t0)

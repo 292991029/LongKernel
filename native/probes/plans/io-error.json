@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {
+      "name": "commit-error",
+      "tasks": [{"arg": 0}],
+      "actions": [{"advance": 1}, {"advance": 1}, {"advance": 1}, {"advance": 1}, {"advance": 1}, {"commit": 0}, {"take": 0}],
+      "goal": {"kind": "commit-error", "code": -3}
+    }
+  ]
+}

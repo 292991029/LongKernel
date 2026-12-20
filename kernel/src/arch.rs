@@ -4,6 +4,8 @@ use core::arch::asm;
 #[allow(dead_code)]
 pub const SOFT: usize = (1usize << 63) | 1;
 pub const TIMER: usize = (1usize << 63) | 5;
+#[allow(dead_code)]
+pub const EXTERNAL: usize = (1usize << 63) | 9;
 pub const ECALL: usize = 8;
 pub const TICKS_PER_US: usize = 10;
 pub const QUANTUM: usize = 1_000 * TICKS_PER_US;
@@ -109,6 +111,46 @@ pub fn now() -> usize {
 pub fn arm(delta: usize) {
     unsafe {
         asm!("csrw 0x14d, {}", in(reg) now().wrapping_add(delta), options(nostack));
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn set_external(on: bool) {
+    let mask = if on {
+        (1usize << 9) | (1usize << 5) | (1usize << 1)
+    } else {
+        (1usize << 5) | (1usize << 1)
+    };
+    unsafe {
+        asm!("csrw sie, {}", in(reg) mask, options(nostack));
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn sip() -> usize {
+    let v: usize;
+    unsafe {
+        asm!("csrr {}, sip", out(reg) v, options(nostack));
+    }
+    v
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn wait_plic() {
+    // Wait for SEIP in S-mode with sstatus.SIE == 0 so start.S never sees an S-mode trap.
+    arm(QUANTUM);
+    unsafe {
+        asm!(
+            "csrw sie, {external}",
+            "wfi",
+            "csrw sie, {normal}",
+            external = in(reg) (1usize << 9) | (1usize << 5) | (1usize << 1),
+            normal = in(reg) (1usize << 5) | (1usize << 1),
+            options(nostack)
+        );
     }
 }
 

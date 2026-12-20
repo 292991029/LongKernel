@@ -1,127 +1,23 @@
 //! A snapshot holds a reference to each allocated private and shared frame.
-//! Dependencies are directed happens-before edges: waiters and RPC peers
-//! follow causal order, and acquiring a lock depends on prior releasers.
+//! Rollback coupling includes synchronization and resource dependencies.
+mod relations;
 use crate::{
-    group::{bit, vc_join, Clock, Group, Output, LOCKS, OUT},
-    memory::{Pool, Vm},
+    group::{bit, vc_join, Clock, Group, Output, DIRTY_WORDS, LOCKS, OUT, SHARED_WORDS},
+    history::History,
+    memory::{Pool, Vm, PAGE},
     trace::Record,
     Core, N,
 };
-use lk::{err, event, state, Reply, SHARED_PAGES};
+use lk::{err, event, Reply};
+use relations::Relations;
 
 pub const MARKS: usize = 8;
-
-#[derive(Clone, Copy)]
-struct Relations {
-    out: [usize; N + 1],
-    releasers: [usize; LOCKS],
-    // Only the latest release by each task can survive a task-level restore.
-    releases: [[Clock; N + 1]; LOCKS],
-    sh_writers: [usize; SHARED_PAGES],
-}
-impl Relations {
-    const EMPTY: Self = Self {
-        out: [0; N + 1],
-        releasers: [0; LOCKS],
-        releases: [[[0; N + 1]; N + 1]; LOCKS],
-        sh_writers: [0; SHARED_PAGES],
-    };
-    fn edge(&mut self, from: usize, to: usize) {
-        if from != 0 && to != 0 && from != to {
-            self.out[from] |= bit(to);
-        }
-    }
-    fn lock_release(&mut self, lock: usize, tid: usize, clock: &Clock) {
-        self.releasers[lock] |= bit(tid);
-        self.releases[lock][tid] = *clock;
-    }
-    fn lock_acquire(&mut self, lock: usize, tid: usize) {
-        let mut prior = self.releasers[lock] & !bit(tid);
-        while prior != 0 {
-            let src = prior.trailing_zeros() as usize + 1;
-            self.out[src] |= bit(tid);
-            prior &= prior - 1;
-        }
-    }
-    fn shared_read(&mut self, page: usize, tid: usize) {
-        let mut prior = self.sh_writers[page] & !bit(tid);
-        while prior != 0 {
-            let src = prior.trailing_zeros() as usize + 1;
-            self.out[src] |= bit(tid);
-            prior &= prior - 1;
-        }
-    }
-    fn shared_write(&mut self, page: usize, tid: usize) {
-        self.shared_read(page, tid);
-        self.sh_writers[page] |= bit(tid);
-    }
-    fn observe_snapshot(&mut self, m: &Group) {
-        for id in 1..=m.count {
-            self.edge(id, m.waiting_for(id));
-        }
-    }
-    fn closure(&self, m: &Group, g: &Group, mut set: usize) -> usize {
-        loop {
-            let prev = set;
-            // A mark has one preimage per page, not per store. Rewinding
-            // any writer also rewinds all co-writers and their successors.
-            for &writers in &self.sh_writers {
-                if writers & set != 0 {
-                    set |= writers;
-                }
-            }
-            for (id, &edges) in self.out.iter().enumerate().skip(1) {
-                if set & bit(id) != 0 {
-                    set |= edges;
-                }
-            }
-            for j in 1..=g.count {
-                if set & bit(j) != 0 {
-                    continue;
-                }
-                let t = &g.tasks[j];
-                let coupled = match t.state {
-                    state::REPLY => set & bit(t.object) != 0,
-                    state::SEND => {
-                        set & bit(t.object) != 0 && m.tasks[t.object].state == state::RECV
-                    }
-                    state::BLOCKED => {
-                        let owner = g.owners[t.object];
-                        owner != 0 && (set & bit(owner) != 0)
-                    }
-                    _ => false,
-                };
-                if coupled {
-                    set |= bit(j);
-                }
-            }
-            if prev == set {
-                return set;
-            }
-        }
-    }
-    fn scrub(&mut self, set: usize, m: &Group) {
-        for (id, slot) in self.out.iter_mut().enumerate().take(N + 1).skip(1) {
-            if set & bit(id) != 0 {
-                *slot = 0;
-            } else {
-                *slot &= !set;
-            }
-        }
-        for r in &mut self.releasers {
-            *r &= !set;
-        }
-        for w in &mut self.sh_writers {
-            *w &= !set;
-        }
-        self.observe_snapshot(m);
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Mark {
     id: usize,
     group: Group,
+    history: History,
     local: bool,
     relations: Relations,
 }
@@ -129,6 +25,7 @@ impl Mark {
     const EMPTY: Self = Self {
         id: 0,
         group: Group::EMPTY,
+        history: History::EMPTY,
         local: false,
         relations: Relations::EMPTY,
     };
@@ -138,57 +35,149 @@ impl Mark {
         self.relations.observe_snapshot(&self.group);
     }
 }
+// Worker harts have no archive. Their slice is empty, so an access in
+// a trial never scans the controller's marks or updates their relations.
+struct Slots<T: 'static>(Option<&'static mut [T]>);
+impl<T> core::ops::Deref for Slots<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+impl<T> core::ops::DerefMut for Slots<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0.as_deref_mut().unwrap_or_default()
+    }
+}
 pub struct Versions {
-    slots: [Mark; MARKS],
+    slots: Slots<Mark>,
+    undo: Slots<Relations>,
+    pub next_seq: usize,
     last: usize,
     pub len: usize,
 }
 
 impl Versions {
     pub const EMPTY: Self = Self {
-        slots: [Mark::EMPTY; MARKS],
+        slots: Slots(None),
+        undo: Slots(None),
+        next_seq: 0,
         last: 0,
         len: 0,
     };
-    pub fn edge(&mut self, from: usize, to: usize) {
-        for mark in &mut self.slots {
+    /// Hart zero calls this exactly once before releasing the worker harts.
+    pub unsafe fn init_controller(&mut self) {
+        static mut ARCHIVE: [Mark; MARKS] = [Mark::EMPTY; MARKS];
+        static mut UNDO: [Relations; MARKS] = [Relations::EMPTY; MARKS];
+        self.slots = Slots(Some(&mut *core::ptr::addr_of_mut!(ARCHIVE)));
+        self.undo = Slots(Some(&mut *core::ptr::addr_of_mut!(UNDO)));
+    }
+    pub fn edge(&mut self, from: usize, to: usize, reasons: usize, locks: usize) {
+        for mark in self.slots.iter_mut() {
             if mark.local {
-                mark.relations.edge(from, to)
+                mark.relations.edge(from, to, reasons, locks, self.next_seq)
             }
         }
     }
     pub fn lock_release(&mut self, lock: usize, tid: usize, clock: &Clock) {
-        for mark in &mut self.slots {
+        for mark in self.slots.iter_mut() {
             if mark.local {
                 mark.relations.lock_release(lock, tid, clock)
             }
         }
     }
     pub fn lock_acquire(&mut self, lock: usize, tid: usize) {
-        for mark in &mut self.slots {
+        for mark in self.slots.iter_mut() {
             if mark.local {
-                mark.relations.lock_acquire(lock, tid)
+                mark.relations.lock_acquire(lock, tid, self.next_seq)
             }
         }
     }
-    pub fn shared_read(&mut self, page: usize, tid: usize) {
-        for mark in &mut self.slots {
-            if mark.local {
-                mark.relations.shared_read(page, tid)
+    pub fn shared_access(&mut self, word: usize, tid: usize, write: bool) {
+        for mark in self.slots.iter_mut().filter(|m| m.local) {
+            mark.relations.shared(word, tid, write, self.next_seq);
+        }
+    }
+    pub fn disk_access(&mut self, tid: usize, write: bool, sectors: u16) {
+        for mark in self.slots.iter_mut().filter(|m| m.local) {
+            mark.relations.disk(tid, write, sectors, self.next_seq);
+        }
+    }
+    pub fn cause(&self, g: &Group, mark: usize, from: usize, to: usize) -> Reply {
+        let idx = match self.slot(mark) {
+            Ok(i) => i,
+            Err(e) => return Reply::error(e),
+        };
+        let m = &self.slots[idx];
+        if !m.local {
+            return Reply::error(err::STALE);
+        }
+        if !m.group.valid(from) || (to != 0 && !m.group.valid(to)) {
+            return Reply::error(err::NOENT);
+        }
+        m.relations.cause(&m.group, g, from, to)
+    }
+    /// A single external command owns an otherwise free mark. It has no
+    /// public id and never competes with a SAVE (only the controller can
+    /// call either). Its pages count against the existing eight-mark bound.
+    pub fn checkpoint(
+        &mut self,
+        g: &Group,
+        history: &History,
+        pool: &mut Pool,
+    ) -> Result<usize, isize> {
+        let idx = self.slots.iter().position(|m| m.id == 0).ok_or(err::FULL)?;
+        // Speculative dispatches update any older local marks too. Keep
+        // their exact input graphs so a losing path leaves no dependency.
+        for (i, m) in self.slots.iter().enumerate() {
+            if m.local {
+                self.undo[i] = m.relations;
+            }
+        }
+        let entry = &mut self.slots[idx];
+        entry.group = *g;
+        entry.group.retain(pool);
+        entry.history = history.fork(pool);
+        Ok(idx)
+    }
+    pub fn has_local(&self) -> bool {
+        self.slots.iter().any(|m| m.local)
+    }
+    pub fn rewind(&mut self, idx: usize, g: &mut Group, history: &mut History, pool: &mut Pool) {
+        let entry = &self.slots[idx];
+        g.clear(pool);
+        *g = entry.group;
+        g.retain(pool);
+        history.restore(pool, &entry.history);
+        for (i, m) in self.slots.iter_mut().enumerate() {
+            if m.local {
+                m.relations = self.undo[i];
             }
         }
     }
-    pub fn shared_write(&mut self, page: usize, tid: usize) {
-        for mark in &mut self.slots {
-            if mark.local {
-                mark.relations.shared_write(page, tid)
+    // The winning group keeps ownership of its pages, history and local
+    // dependency graphs in the checkpoint until the diagnostic run ends.
+    // Swapping a second time discards *all* effects of the diagnostic.
+    pub fn swap_trial(&mut self, idx: usize, g: &mut Group, history: &mut History) {
+        let entry = &mut self.slots[idx];
+        core::mem::swap(g, &mut entry.group);
+        core::mem::swap(history, &mut entry.history);
+        for (i, m) in self.slots.iter_mut().enumerate() {
+            if m.local {
+                core::mem::swap(&mut m.relations, &mut self.undo[i]);
             }
         }
     }
-    pub fn save(&mut self, g: &Group, vm: &mut Vm) -> Reply {
+    pub fn release_checkpoint(&mut self, idx: usize, pool: &mut Pool) {
+        let entry = &mut self.slots[idx];
+        entry.group.clear(pool);
+        entry.history.clear(pool);
+    }
+    pub fn save(&mut self, g: &Group, history: &History, vm: &mut Vm) -> Reply {
         let Some(m) = self.slots.iter_mut().find(|m| m.id == 0) else {
             return Reply::error(err::FULL);
         };
+        m.history = history.fork(&mut vm.pool);
         self.last += 1;
         self.len += 1;
         m.id = self.last;
@@ -197,7 +186,7 @@ impl Versions {
         m.arm();
         Reply::data(m.id, g.head, g.mask(), g.elapsed, vm.pool.used, self.len)
     }
-    fn slot(&self, id: usize) -> Result<usize, isize> {
+    pub(crate) fn slot(&self, id: usize) -> Result<usize, isize> {
         if id == 0 || id > self.last {
             return Err(err::NOENT);
         }
@@ -209,6 +198,7 @@ impl Versions {
             Ok(i) => {
                 let m = &mut self.slots[i];
                 m.group.clear(pool);
+                m.history.clear(pool);
                 m.local = false;
                 m.id = 0;
                 self.len -= 1;
@@ -217,9 +207,10 @@ impl Versions {
         }
     }
     pub fn clear(&mut self, pool: &mut Pool) {
-        for m in &mut self.slots {
+        for m in self.slots.iter_mut() {
             if m.id != 0 {
                 m.group.clear(pool);
+                m.history.clear(pool);
                 m.local = false;
                 m.id = 0;
             }
@@ -247,7 +238,7 @@ impl Versions {
         }
     }
     pub fn invalidate_local(&mut self) {
-        for m in &mut self.slots {
+        for m in self.slots.iter_mut() {
             m.local = false
         }
     }
@@ -276,10 +267,7 @@ impl Mail {
         len: 0,
         epoch: 0,
     };
-    fn publish(&mut self, g: &mut Group) -> Result<usize, isize> {
-        if self.read != self.len {
-            return Err(err::BUSY);
-        }
+    fn publish(&mut self, g: &mut Group) -> usize {
         self.read = 0;
         self.len = 0;
         self.epoch += 1;
@@ -292,7 +280,7 @@ impl Mail {
             t.nout = 0;
         }
         self.items[..self.len].sort_unstable_by_key(|p| p.item.serial);
-        Ok(self.len)
+        self.len
     }
     pub fn take(&mut self) -> Reply {
         if self.read == self.len {
@@ -313,13 +301,19 @@ impl Mail {
 
 impl Core {
     pub fn commit(&mut self) -> Reply {
-        match self.mail.publish(&mut self.group) {
-            Err(e) => Reply::error(e),
-            Ok(n) => {
-                self.versions.clear(&mut self.vm.pool);
-                Reply::data(n, self.mail.epoch, self.group.head, 0, 0, 0)
-            }
+        // Do all fallible work before advancing the batch number, draining
+        // reversible output or invalidating marks. No other hart owns Mail.
+        if self.mail.read != self.mail.len {
+            return Reply::error(err::BUSY);
         }
+        let written = match self.group.disk.commit_to_hardware(&mut self.vm.pool) {
+            Ok(w) => w,
+            Err(e) => return Reply::error(e),
+        };
+        let n = self.mail.publish(&mut self.group);
+        self.branches.clear(&mut self.vm.pool);
+        self.versions.clear(&mut self.vm.pool);
+        Reply::data(n, self.mail.epoch, self.group.head, written, 0, 0)
     }
 
     pub fn restore(&mut self, id: usize, mask: usize) -> Reply {
@@ -331,13 +325,17 @@ impl Core {
         // dependencies would no longer describe the current path.
         self.versions.invalidate_local();
         let m = &mut self.versions.slots[idx];
+        let saved = &m.history;
         let g = &mut self.group;
         if mask == 0 {
             g.clear(&mut self.vm.pool);
             *g = m.group;
+            self.history.restore(&mut self.vm.pool, saved);
             g.retain(&mut self.vm.pool);
             m.arm();
+            self.branches.mark_restored(idx);
         } else {
+            self.branches.fence_main();
             // Keep the global domain clock and round-robin position. Only
             // causally affected tasks and their lock ownership roll back.
             for tid in 1..=g.count {
@@ -349,20 +347,48 @@ impl Core {
                     g.vc[tid] = m.group.vc[tid];
                 }
             }
-            for s in 0..SHARED_PAGES {
-                if (m.relations.sh_writers[s] & set) != 0 {
-                    if g.shared.frames[s] != 0 {
-                        self.vm.pool.release(g.shared.frames[s]);
+            g.lr_owner = 0;
+            for (chunk_idx, &bits) in m.relations.sh_word_touched.iter().enumerate() {
+                let mut b = bits;
+                while b != 0 {
+                    let off = b.trailing_zeros() as usize;
+                    let w = chunk_idx * 64 + off;
+                    let rollback_write = m.relations.sh_word_writers[w] as usize & set != 0;
+                    if rollback_write {
+                        let page = w / (PAGE / 8);
+                        let byte_off = (w % (PAGE / 8)) * 8;
+                        let old_pa = m.group.shared.frames[page];
+                        let old_val = if old_pa == 0 {
+                            0u64
+                        } else {
+                            unsafe { core::ptr::read((old_pa + byte_off) as *const u64) }
+                        };
+                        if old_val != 0 || g.shared.frames[page] != 0 {
+                            let pa = self.vm.ensure_shared_writable(&mut g.shared, page);
+                            unsafe { core::ptr::write((pa + byte_off) as *mut u64, old_val) };
+                        }
                     }
-                    g.shared.frames[s] = m.group.shared.frames[s];
-                    if g.shared.frames[s] != 0 {
-                        self.vm.pool.retain(g.shared.frames[s]);
-                    }
+                    self.history.restore_word(
+                        &mut self.vm.pool,
+                        saved,
+                        w,
+                        set,
+                        if rollback_write { u8::MAX } else { 0 },
+                    );
+                    b &= b - 1;
                 }
-                for tid in 1..=g.count {
-                    if set & bit(tid) != 0 {
-                        g.sh_write_epoch[s][tid] = m.group.sh_write_epoch[s][tid];
-                        g.sh_read_epoch[s][tid] = m.group.sh_read_epoch[s][tid];
+            }
+            for page in 0..lk::SHARED_PAGES {
+                if m.group.shared.frames[page] == 0 && g.shared.frames[page] != 0 {
+                    let pa = g.shared.frames[page];
+                    let zero = unsafe {
+                        core::slice::from_raw_parts(pa as *const u64, PAGE / 8)
+                            .iter()
+                            .all(|&w| w == 0)
+                    };
+                    if zero {
+                        self.vm.pool.release(pa);
+                        g.shared.frames[page] = 0;
                     }
                 }
             }
@@ -386,6 +412,11 @@ impl Core {
                         kept &= kept - 1;
                     }
                 }
+            }
+            if (m.relations.disk_writers as usize & set) != 0 {
+                g.disk.clear(&mut self.vm.pool);
+                g.disk = m.group.disk;
+                g.disk.retain(&mut self.vm.pool);
             }
             m.relations.scrub(set, &m.group);
             m.local = true;

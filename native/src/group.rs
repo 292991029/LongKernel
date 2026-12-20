@@ -5,10 +5,12 @@ use crate::{
     memory::{Pages, Pool, Shared, Vm},
     N,
 };
-use lk::{err, policy, state, Reply, SHARED_PAGES};
+use lk::{err, policy, state, Reply};
 
 pub const LOCKS: usize = 8;
 pub const OUT: usize = 8;
+pub const SHARED_WORDS: usize = crate::memory::SHARED_WORDS;
+pub const DIRTY_WORDS: usize = SHARED_WORDS / 64;
 
 // A group can survive arbitrarily many RUN calls. Its epochs must not
 // saturate at the 16-bit limit on the number of dispatches in one call.
@@ -32,6 +34,7 @@ impl Output {
 pub struct Task {
     pub frame: Frame,
     pub image: usize,
+    pub launch: [usize; 2],
     pub pages: Pages,
     pub state: usize,
     pub priority: usize,
@@ -50,6 +53,7 @@ impl Task {
     pub const EMPTY: Self = Self {
         frame: Frame::EMPTY,
         image: 0,
+        launch: [0; 2],
         pages: Pages::EMPTY,
         state: state::EMPTY,
         priority: 0,
@@ -86,8 +90,10 @@ pub struct Group {
     pub shared: Shared,
     pub vc: [Clock; N + 1],
     pub lock_vc: [Clock; LOCKS],
-    pub sh_write_epoch: [Clock; SHARED_PAGES],
-    pub sh_read_epoch: [Clock; SHARED_PAGES],
+    pub disk: crate::disk::DiskState,
+    pub lr_owner: u8,
+    pub lr_width: u8,
+    pub lr_offset: u16,
     pub cursor: usize,
     pub elapsed: usize,
     pub head: usize,
@@ -113,8 +119,10 @@ impl Group {
         shared: Shared::EMPTY,
         vc: [[0; N + 1]; N + 1],
         lock_vc: [[0; N + 1]; LOCKS],
-        sh_write_epoch: [[0; N + 1]; SHARED_PAGES],
-        sh_read_epoch: [[0; N + 1]; SHARED_PAGES],
+        disk: crate::disk::DiskState::EMPTY,
+        lr_owner: 0,
+        lr_width: 0,
+        lr_offset: 0,
         cursor: 0,
         elapsed: 0,
         head: 0,
@@ -141,6 +149,7 @@ impl Group {
             frame,
             image,
             pages: vm.fresh(image),
+            launch: [pc, arg],
             priority,
             deadline,
             state: if parked == 1 {
@@ -157,12 +166,14 @@ impl Group {
     }
     pub fn retain(&self, pool: &mut Pool) {
         self.shared.retain(pool);
+        self.disk.retain(pool);
         for t in &self.tasks[1..=self.count] {
             t.pages.retain(pool)
         }
     }
     pub fn clear(&mut self, pool: &mut Pool) {
         self.shared.release(pool);
+        self.disk.clear(pool);
         for t in &mut self.tasks[1..=self.count] {
             t.pages.release(pool)
         }
@@ -175,6 +186,7 @@ impl Group {
     pub fn import(&mut self, vm: &mut Vm, source: &Self) {
         self.clear(&mut vm.pool);
         *self = *source;
+        self.disk = source.disk.imported(&mut vm.pool);
         let src_shared = self.shared;
         self.shared = Shared::EMPTY;
         self.shared.import(&mut vm.pool, src_shared);
@@ -198,39 +210,14 @@ impl Group {
         vc_join(&mut self.vc[to], &src);
         self.vc[from][from] += 1;
     }
-    /// Attribute a conflict to the actual fault, before a subsequent access
-    /// or an ecall in this dispatch can change its page or synchronization.
-    pub fn observe_shared(
-        &mut self,
-        id: usize,
-        page: usize,
-        write: bool,
-        versions: &mut crate::versions::Versions,
-    ) -> usize {
-        let mut peers = 0;
-        for other in 1..=self.count {
-            let known = self.vc[id][other];
-            if other != id
-                && (known < self.sh_write_epoch[page][other]
-                    || (write && known < self.sh_read_epoch[page][other]))
-            {
-                peers |= bit(other);
-            }
-        }
-        if write {
-            versions.shared_write(page, id);
-            self.sh_write_epoch[page][id] = self.vc[id][id];
-        } else {
-            versions.shared_read(page, id);
-            self.sh_read_epoch[page][id] = self.vc[id][id];
-        }
-        peers
-    }
     pub fn mask(&self) -> usize {
         (1 << self.count) - 1
     }
     pub fn ready(&self) -> usize {
         self.state_mask(state::READY)
+    }
+    pub fn unfinished(&self) -> usize {
+        self.mask() & !(self.state_mask(state::DONE) | self.parked())
     }
     pub fn parked(&self) -> usize {
         self.state_mask(state::PARKED)
@@ -388,7 +375,7 @@ impl Group {
     }
     /// Compute a 128-bit state fingerprint, reusing cached hashes for COW pages.
     /// mode 0 hashes canonical logical state; mode 1 includes scheduling counters.
-    pub fn digest(&self, pool: &mut Pool, mode: usize) -> Reply {
+    pub fn digest(&self, pool: &mut Pool, history: &crate::history::History, mode: usize) -> Reply {
         if mode > 1 {
             return Reply::error(err::ARG);
         }
@@ -408,16 +395,43 @@ impl Group {
             mix(&mut hi, &mut lo, owner as u64);
         }
         // Equal page contents do not imply equal outcomes of the next
-        // access. Include synchronization and the last per-task accesses
+        // access. Include synchronization and per-word access epochs
         // even in the time-independent logical state.
-        for clock in self.vc[1..=self.count]
-            .iter()
-            .chain(&self.lock_vc)
-            .chain(&self.sh_write_epoch)
-            .chain(&self.sh_read_epoch)
-        {
+        for clock in self.vc[1..=self.count].iter().chain(&self.lock_vc) {
             for &epoch in &clock[1..=self.count] {
                 mix(&mut hi, &mut lo, epoch);
+            }
+        }
+        history.digest(self.count, |v| mix(&mut hi, &mut lo, v));
+        // RESET and a successful COMMIT can leave identical empty overlays
+        // backed by different disk contents. Reads still observe the base.
+        mix(&mut hi, &mut lo, crate::virtio::online() as u64);
+        if crate::virtio::online() {
+            for lba in 0..crate::disk::DISK_BLOCKS {
+                for bytes in crate::virtio::base_sector(lba).as_chunks::<8>().0 {
+                    mix(&mut hi, &mut lo, u64::from_le_bytes(*bytes));
+                }
+            }
+        }
+        mix(&mut hi, &mut lo, self.disk.persisted_mask as u64);
+        mix(&mut hi, &mut lo, self.disk.pending_len as u64);
+        if self.disk.persisted_mask != 0 {
+            for lba in 0..crate::disk::DISK_BLOCKS {
+                if (self.disk.persisted_mask & (1u16 << lba)) != 0 {
+                    mix(&mut hi, &mut lo, lba as u64);
+                    for chunk in self.disk.persisted_data(lba).as_chunks::<8>().0 {
+                        mix(&mut hi, &mut lo, u64::from_le_bytes(*chunk));
+                    }
+                }
+            }
+        }
+        for (i, &lba) in self.disk.pending[..self.disk.pending_len as usize]
+            .iter()
+            .enumerate()
+        {
+            mix(&mut hi, &mut lo, lba as u64);
+            for chunk in self.disk.pending_data(i).as_chunks::<8>().0 {
+                mix(&mut hi, &mut lo, u64::from_le_bytes(*chunk));
             }
         }
         for pa in self.shared.frames {

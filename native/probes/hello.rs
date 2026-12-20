@@ -5,7 +5,9 @@
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
     let cap = lk::info(lk::ABI_MAJOR).result().unwrap();
-    assert_eq!((cap.a, cap.b), (lk::ABI_MAJOR, lk::ABI_MINOR));
+    // This client only relies on base calls. A newer minor is compatible.
+    assert_eq!(cap.a, lk::ABI_MAJOR);
+    assert_ne!(cap.c & lk::feature::DISPATCH, 0);
     lk::println!(
         "external rust | abi={}.{} hz={} harts={} quantum={} features={:#x}",
         cap.a,

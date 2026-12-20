@@ -25,19 +25,27 @@ FLAGS = [
 ]
 
 
-def bundle(images, dest):
+def bundle(images, dest, *, payload=None):
     if not 1 <= len(images) <= 3:
         raise ValueError("Expected a controller and zero, one or two workers")
     data = [Path(f).read_bytes() for f in images]
     lengths = [len(b) for b in data] + [0] * (3 - len(data))
-    header = struct.pack("<4sIII", b"LKB1", *lengths) if len(images) > 1 else b""
+    if any(not b for b in data):
+        raise ValueError("Empty ELF in boot bundle")
+    if payload is not None:
+        if len(payload) > 65536:
+            raise ValueError("Boot input exceeds 65536 bytes")
+        header = struct.pack("<4sIIII", b"LKB2", *lengths, len(payload))
+        data.append(payload)
+    else:
+        header = struct.pack("<4sIII", b"LKB1", *lengths) if len(images) > 1 else b""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(header + b"".join(data))
     return dest
 
 
-def compile_client(source, dest, env=None):
+def compile_client(source, dest, env=None, *, debug=False):
     """Override tools with RUSTC, LK_ZIG, LK_CLANG and LK_LLD."""
     cfg = os.environ.copy() if env is None else env
     src = Path(source).resolve()
@@ -54,6 +62,8 @@ def compile_client(source, dest, env=None):
         work = Path(tmp)
         if src.suffix == ".rs":
             common = [cfg.get("RUSTC", "rustc"), "--edition=2021", "--target", TARGET, *FLAGS]
+            if debug:
+                common.extend(["-C", "debuginfo=2"])
             lib = work / "liblk.rlib"
             run(
                 [
@@ -113,7 +123,7 @@ def compile_client(source, dest, env=None):
                     "-mcmodel=medany",
                     "-msmall-data-limit=0",
                     "-O2",
-                    "-g0",
+                    "-g" if debug else "-g0",
                     "-I",
                     SDK / "include",
                     "-c",
@@ -151,11 +161,17 @@ def main():
         action="store_true",
         help="Bundle a controller ELF and up to two worker ELFs as one -initrd",
     )
+    cli.add_argument("--debug", action="store_true", help="Keep DWARF debug symbols")
+    cli.add_argument(
+        "--input", type=Path, help="Opaque boot input for the controller (up to 64 KiB)"
+    )
     opt = cli.parse_args()
+    if opt.input and not opt.bundle:
+        cli.error("--input requires --bundle")
     if opt.bundle:
-        print(bundle(opt.source, opt.out))
+        print(bundle(opt.source, opt.out, payload=opt.input.read_bytes() if opt.input else None))
     elif len(opt.source) == 1:
-        print(compile_client(opt.source[0], opt.out))
+        print(compile_client(opt.source[0], opt.out, debug=opt.debug))
     else:
         cli.error("Choose a single source file or use --bundle for multiple ELFs")
 

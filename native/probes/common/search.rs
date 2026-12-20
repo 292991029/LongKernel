@@ -174,6 +174,7 @@ core::arch::global_asm!(r#"
     .section .text.tickworker,"ax"
     .balign 4
     .globl tickworker
+    .type tickworker, @function
 tickworker:
     mv t3, a0
     li t1, {clock}
@@ -194,6 +195,7 @@ tickworker:
 3:
     li a7, {exit_op}
     ecall
+    .size tickworker, .-tickworker
 "#, clock=const k::CLOCK, yield_op=const k::op::YIELD, exit_op=const k::op::EXIT);
 extern "C" {
     fn tickworker(address: usize) -> !;

@@ -5,16 +5,16 @@ use crate::{
     trace::Record,
     Core,
 };
-use lk::{err, event, op, policy, state, Reply};
+use lk::{err, event, op, policy, reason, state, Reply};
 
 impl Core {
-    fn wake(&mut self, tid: usize, out: Reply, r: &mut Record) {
+    fn wake(&mut self, tid: usize, out: Reply, r: &mut Record, why: usize) {
         let t = &mut self.group.tasks[tid];
         t.state = state::READY;
         t.object = 0;
         respond(&mut t.frame, out);
         r.wake |= bit(tid);
-        self.versions.edge(r.actor, tid);
+        self.versions.edge(r.actor, tid, reason::WAKE | why, 0);
     }
 
     fn release_lock(&mut self, k: usize, r: &mut Record) {
@@ -22,6 +22,22 @@ impl Core {
             policy::FOLLOW | policy::ONCE => policy::PI,
             p => p,
         };
+        let rr_contested = pick == policy::RR
+            && (1..=self.group.count)
+                .filter(|&id| {
+                    let t = &self.group.tasks[id];
+                    t.state == state::BLOCKED && t.object == k
+                })
+                .count()
+                >= 2;
+        if let Some(d) = self.branches.record() {
+            d.locks |= 1 << k;
+            if matches!(pick, policy::PI | policy::EDF) {
+                d.handoff(&self.group, k);
+            } else if rr_contested {
+                d.observed = true;
+            }
+        }
         let ranks = self.group.ranks(pick);
         let next = (1..=self.group.count)
             .filter(|&id| {
@@ -32,7 +48,7 @@ impl Core {
             .unwrap_or(0);
         self.group.owners[k] = next;
         if next != 0 {
-            self.wake(next, Reply::one(k), r);
+            self.wake(next, Reply::one(k), r, 0);
             self.versions.lock_acquire(k, next);
             self.group.sync_lock_acquire(k, next);
             r.peer = next;
@@ -55,7 +71,7 @@ impl Core {
             let t = &self.group.tasks[i];
             if matches!(t.state, state::SEND | state::REPLY) && t.object == tid {
                 self.group.sync_edge(tid, i);
-                self.wake(i, Reply::error(err::PEER), r);
+                self.wake(i, Reply::error(err::PEER), r, reason::PEER);
             }
         }
     }
@@ -70,7 +86,14 @@ impl Core {
         r.event = event::OTHER;
         r.object = op;
         match op {
-            op::WHO | op::INFO | op::LIMITS => self.info(op, tid, obj),
+            op::WHO | op::INFO | op::LIMITS => {
+                if op == op::WHO {
+                    if let Some(d) = self.branches.record() {
+                        d.call(op, obj, tid, self.group.count);
+                    }
+                }
+                self.info(op, tid, obj)
+            }
             op::EXIT => {
                 r.event = event::EXIT;
                 r.object = obj;
@@ -92,12 +115,18 @@ impl Core {
                     if owner != tid {
                         return Reply::error(err::STATE);
                     }
+                    if let Some(d) = self.branches.record() {
+                        d.call(op, obj, tid, self.group.count);
+                    }
                     r.event = event::UNLOCK;
                     self.group.sync_lock_release(obj, tid);
                     self.versions
                         .lock_release(obj, tid, &self.group.lock_vc[obj]);
                     self.release_lock(obj, r);
                 } else if owner == 0 {
+                    if let Some(d) = self.branches.record() {
+                        d.call(op, obj, tid, self.group.count);
+                    }
                     r.event = event::LOCK;
                     self.versions.lock_acquire(obj, tid);
                     self.group.sync_lock_acquire(obj, tid);
@@ -105,9 +134,12 @@ impl Core {
                 } else if owner == tid {
                     return Reply::error(err::CYCLE);
                 } else {
+                    if let Some(d) = self.branches.record() {
+                        d.call(op, obj, tid, self.group.count);
+                    }
                     r.event = event::WAIT;
                     r.peer = owner;
-                    self.versions.edge(owner, tid);
+                    self.versions.edge(owner, tid, reason::WAIT, 1 << obj);
                     t.state = state::BLOCKED;
                     t.object = obj;
                 }
@@ -117,9 +149,12 @@ impl Core {
                 if !self.group.valid(obj) || obj == tid {
                     return Reply::error(err::ARG);
                 }
+                if let Some(d) = self.branches.record() {
+                    d.call(op, obj, tid, self.group.count);
+                }
                 let to = self.group.tasks[obj].state;
                 if matches!(to, state::DONE | state::FAULT) {
-                    self.versions.edge(obj, tid);
+                    self.versions.edge(obj, tid, reason::PEER, 0);
                     return Reply::error(err::PEER);
                 }
                 r.event = event::CALL;
@@ -132,13 +167,16 @@ impl Core {
                 if to == state::RECV {
                     t.state = state::REPLY;
                     self.group.sync_edge(tid, obj);
-                    self.wake(obj, Reply::data(tid, word, tag, 0, 0, 0), r);
+                    self.wake(obj, Reply::data(tid, word, tag, 0, 0, 0), r, reason::RPC);
                 } else {
                     t.state = state::SEND;
                 }
                 Reply::OK
             }
             op::RECV => {
+                if let Some(d) = self.branches.record() {
+                    d.call(op, obj, tid, self.group.count);
+                }
                 r.event = event::RECV;
                 r.object = 0;
                 if let Some(client) = (1..=self.group.count).find(|&other| {
@@ -148,7 +186,7 @@ impl Core {
                     let from = &mut self.group.tasks[client];
                     from.state = state::REPLY;
                     let (val, tg) = (from.value, from.tag);
-                    self.versions.edge(client, tid);
+                    self.versions.edge(client, tid, reason::RPC, 0);
                     self.group.sync_edge(client, tid);
                     r.object = client;
                     r.peer = client;
@@ -166,8 +204,11 @@ impl Core {
                 if dest.state != state::REPLY || dest.object != tid {
                     return Reply::error(err::STATE);
                 }
+                if let Some(d) = self.branches.record() {
+                    d.call(op, obj, tid, self.group.count);
+                }
                 self.group.sync_edge(tid, obj);
-                self.wake(obj, Reply::data(tid, word, tag, 0, 0, 0), r);
+                self.wake(obj, Reply::data(tid, word, tag, 0, 0, 0), r, reason::RPC);
                 r.event = event::REPLY;
                 r.peer = obj;
                 r.object = obj;
@@ -188,6 +229,64 @@ impl Core {
                 // The payload stays private until the controller commits it.
                 r.object = word;
                 Reply::one(t.nout)
+            }
+            op::BLK_READ | op::BLK_WRITE | op::BLK_FLUSH => {
+                if !crate::virtio::online() {
+                    return Reply::error(err::OFFLINE);
+                }
+                let mut buf = [0u8; crate::virtio::SECTOR];
+                if op == op::BLK_FLUSH {
+                    let disk = &mut self.group.disk;
+                    let sectors = disk.pending[..disk.pending_len as usize]
+                        .iter()
+                        .fold(0, |m, &lba| m | 1u16 << lba);
+                    if let Some(d) = self.branches.record() {
+                        d.queue(
+                            self.trace.sequence + 1,
+                            &disk.pending[..disk.pending_len as usize],
+                            true,
+                        );
+                    }
+                    let n = disk.flush(&mut self.vm.pool);
+                    self.versions.disk_access(tid, true, sectors);
+                    r.event = event::BLK_FLUSH;
+                    r.object = n;
+                    Reply::one(n)
+                } else if obj >= crate::disk::DISK_BLOCKS {
+                    Reply::error(err::RANGE)
+                } else if op == op::BLK_READ {
+                    let image = self.group.tasks[tid].image;
+                    self.group.disk.read(obj, &mut buf);
+                    if self
+                        .vm
+                        .write_task(tid, image, &mut self.group.tasks[tid].pages, word, &buf)
+                        .is_none()
+                    {
+                        return Reply::error(err::RANGE);
+                    }
+                    self.versions.disk_access(tid, false, 1 << obj);
+                    r.event = event::BLK_READ;
+                    r.object = obj;
+                    Reply::one(crate::virtio::SECTOR)
+                } else {
+                    if self.vm.read_task(tid, word, &mut buf).is_none() {
+                        return Reply::error(err::RANGE);
+                    }
+                    let prev_len = self.group.disk.pending_len as usize;
+                    let prev_pending = self.group.disk.pending;
+                    match self.group.disk.write(&mut self.vm.pool, obj, &buf) {
+                        Ok(n) => {
+                            if let Some(d) = self.branches.record() {
+                                d.queue(self.trace.sequence + 1, &prev_pending[..prev_len], false);
+                            }
+                            self.versions.disk_access(tid, true, 1 << obj);
+                            r.event = event::BLK_WRITE;
+                            r.object = obj;
+                            Reply::one(n)
+                        }
+                        Err(e) => Reply::error(e),
+                    }
+                }
             }
             _ => Reply::error(err::NOSYS),
         }

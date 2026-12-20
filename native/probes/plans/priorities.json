@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "name": "writer-priority",
+      "tasks": [
+        {"image": 2, "arg": 0, "priority": 4},
+        {"image": 1, "arg": 0, "priority": 9},
+        {"image": 1, "arg": 12}
+      ],
+      "actions": [{"advance": 1}, {"advance": 1}, {"advance": 1}],
+      "goal": {"kind": "fault", "task": 1, "image": 2, "object": 2}
+    },
+    {
+      "name": "reader-priority",
+      "tasks": [
+        {"image": 2, "arg": 0, "priority": 9},
+        {"image": 1, "arg": 0, "priority": 4},
+        {"image": 1, "arg": 12}
+      ],
+      "actions": [{"advance": 1}, {"advance": 1}, {"advance": 1}],
+      "goal": {"kind": "fault", "task": 1, "image": 2, "object": 2}
+    }
+  ]
+}

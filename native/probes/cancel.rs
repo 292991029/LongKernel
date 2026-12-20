@@ -11,7 +11,7 @@ extern "C" fn task(_: usize, id: usize) -> ! {
     } else {
         // Leave enough time for the first hart to enter U mode in count mode.
         unsafe {
-            core::arch::asm!("li t0,24000","2:","addi t0,t0,-1","bnez t0,2b",out("t0") _,options(nostack));
+            core::arch::asm!("li t0,12000","2:","addi t0,t0,-1","bnez t0,2b",out("t0") _,options(nostack));
         }
     }
     k::exit(0)

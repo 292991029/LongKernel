@@ -5,7 +5,13 @@ use core::ptr;
 use lk::{err, Reply, CLOCK, IMAGE, SHARED, SHARED_PAGES, STACK_END};
 
 pub const PAGE: usize = 4096;
-const COUNT: usize = 3072; // 12 MiB per hart in the 48 MiB reserved after the kernel
+pub const SHARED_WORDS: usize = SHARED_PAGES * (PAGE / 8);
+// The 48 MiB arena is unchanged. Only hart 0 owns marks and extra ELFs.
+// The other harts borrow immutable programs and own one trial at a time.
+// Reserve space for eight additional independent branch images. The
+// controller and workers still share the original fixed 48 MiB arena.
+const COUNT: usize = 6400;
+const WORKER_COUNT: usize = (48 * 1024 * 1024 / PAGE - COUNT) / (crate::HARTS - 1);
 const ARENA: usize = 0x8100_0000;
 const STACK: usize = 4;
 pub const PRIVATE: usize = 16;
@@ -25,81 +31,206 @@ pub struct Image {
     pub pages: usize,
 }
 
+// Metadata pages share the per-hart allocator, but are never mapped to U.
+// Keep their COW charges separate from task page faults in MEMORY.
+#[derive(Clone, Copy)]
+pub enum Backing {
+    History,
+    Overlay,
+}
+
+/// One-based page index in the common physical arena. Unlike a per-pool
+/// index it also names a frozen worker's page during import. Zero is absent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetaPage(u16);
+
+impl MetaPage {
+    pub const EMPTY: Self = Self(0);
+    fn new(pa: usize) -> Self {
+        debug_assert!((ARENA..0x8400_0000).contains(&pa) && pa.is_multiple_of(PAGE));
+        Self(((pa - ARENA) / PAGE + 1) as u16)
+    }
+    pub fn present(self) -> bool {
+        self.0 != 0
+    }
+    pub fn addr(self) -> usize {
+        debug_assert!(self.present());
+        (ARENA - PAGE) + self.0 as usize * PAGE
+    }
+}
+const _: () = assert!((0x8400_0000 - ARENA) / PAGE <= u16::MAX as usize);
+
+struct Counters {
+    live: usize,
+    peak: usize,
+    retained: usize,
+    cow: usize,
+    imported: usize,
+}
+impl Counters {
+    pub const EMPTY: Self = Self {
+        live: 0,
+        peak: 0,
+        retained: 0,
+        cow: 0,
+        imported: 0,
+    };
+}
+
 pub struct Pool {
+    meta: [Counters; 2],
     base: usize,
     next: usize,
     free: usize,
-    refs: [u16; COUNT],
-    hashes: [u64; COUNT],
+    refs: Option<&'static mut [u16]>,
+    hashes: Option<&'static mut [u64]>,
     pub used: usize,
     pub peak: usize,
     pub copied: usize,
+    pub claims: usize,
     pub faults: usize,
 }
 
 impl Pool {
     const EMPTY: Self = Self {
+        meta: [const { Counters::EMPTY }; 2],
         base: 0,
         next: 0,
         free: 0,
-        refs: [0; COUNT],
-        hashes: [0; COUNT],
+        refs: None,
+        hashes: None,
         used: 0,
         peak: 0,
         copied: 0,
+        claims: 0,
         faults: 0,
     };
 
+    unsafe fn init(&mut self, hart: usize) {
+        static mut MAIN_REFS: [u16; COUNT] = [0; COUNT];
+        static mut MAIN_HASHES: [u64; COUNT] = [0; COUNT];
+        static mut WORKER_REFS: [[u16; WORKER_COUNT]; crate::HARTS - 1] =
+            [[0; WORKER_COUNT]; crate::HARTS - 1];
+        if hart == 0 {
+            self.refs = Some(&mut *core::ptr::addr_of_mut!(MAIN_REFS));
+            self.hashes = Some(&mut *core::ptr::addr_of_mut!(MAIN_HASHES));
+        } else {
+            self.refs = Some(&mut (*core::ptr::addr_of_mut!(WORKER_REFS))[hart - 1]);
+            self.hashes = None;
+        }
+    }
+
     fn index(&self, pa: usize) -> usize {
+        debug_assert!(pa >= self.base && pa.is_multiple_of(PAGE));
         (pa - self.base) / PAGE
     }
     pub fn refs(&self, pa: usize) -> usize {
-        self.refs[self.index(pa)] as usize
+        self.refs.as_deref().unwrap()[self.index(pa)] as usize
     }
     pub fn retain(&mut self, pa: usize) {
         let key = self.index(pa);
-        self.refs[key] += 1;
+        self.refs.as_deref_mut().unwrap()[key] += 1;
     }
     pub fn release(&mut self, pa: usize) {
         let key = self.index(pa);
-        self.refs[key] -= 1;
-        if self.refs[key] == 0 {
+        let refs = self.refs.as_deref_mut().unwrap();
+        refs[key] -= 1;
+        if refs[key] == 0 {
             unsafe { ptr::write(pa as *mut usize, self.free) }
             self.free = pa;
             self.used -= 1;
         }
     }
-    fn alloc(&mut self) -> usize {
+    fn claim(&mut self) -> usize {
         let addr = if self.free != 0 {
             let p = self.free;
             self.free = unsafe { ptr::read(p as *const usize) };
             p
         } else {
-            assert!(self.next < COUNT);
+            assert!(
+                self.next
+                    < if self.base == ARENA {
+                        COUNT
+                    } else {
+                        WORKER_COUNT
+                    }
+            );
             let p = self.base + self.next * PAGE;
             self.next += 1;
             p
         };
         self.retain(addr);
-        self.hashes[self.index(addr)] = 0;
+        self.invalidate_hash(addr);
         self.used += 1;
+        self.claims += 1;
         self.peak = self.peak.max(self.used);
+        addr
+    }
+    fn alloc(&mut self) -> usize {
+        let addr = self.claim();
         unsafe { ptr::write_bytes(addr as *mut u8, 0, PAGE) }
         addr
     }
     fn copy(&mut self, src: usize) -> usize {
-        let dest = self.alloc();
+        // A full overwrite has no need for an extra page of zero stores.
+        let dest = self.claim();
         unsafe { ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, PAGE) }
         dest
     }
+    pub fn stats(&self, kind: Backing, units: usize) -> Reply {
+        let c = &self.meta[kind as usize];
+        Reply::data(c.live, c.peak, c.retained, c.cow, c.imported, units)
+    }
+    fn new_meta(&mut self, kind: Backing, src: usize) -> usize {
+        let pa = if src == 0 {
+            self.alloc()
+        } else {
+            self.copy(src)
+        };
+        let c = &mut self.meta[kind as usize];
+        c.live += 1;
+        c.peak = c.peak.max(c.live);
+        pa
+    }
+    pub fn retain_meta(&mut self, kind: Backing, page: MetaPage) {
+        self.retain(page.addr());
+        self.meta[kind as usize].retained += 1;
+    }
+    pub fn release_meta(&mut self, kind: Backing, page: MetaPage) {
+        if self.refs(page.addr()) == 1 {
+            self.meta[kind as usize].live -= 1;
+        }
+        self.release(page.addr());
+    }
+    pub fn import_meta(&mut self, kind: Backing, src: MetaPage) -> MetaPage {
+        self.meta[kind as usize].imported += 1;
+        MetaPage::new(self.new_meta(kind, src.addr()))
+    }
+    pub fn meta_cost(&self, frame: MetaPage) -> usize {
+        usize::from(!frame.present() || self.refs(frame.addr()) > 1)
+    }
+    pub fn writable_meta(&mut self, kind: Backing, frame: &mut MetaPage) -> usize {
+        if !frame.present() {
+            *frame = MetaPage::new(self.new_meta(kind, 0));
+        } else if self.refs(frame.addr()) > 1 {
+            let old = *frame;
+            *frame = MetaPage::new(self.new_meta(kind, old.addr()));
+            self.release_meta(kind, old);
+            self.meta[kind as usize].cow += 1;
+        }
+        frame.addr()
+    }
     pub fn invalidate_hash(&mut self, pa: usize) {
         if pa != 0 {
-            self.hashes[self.index(pa)] = 0;
+            let key = self.index(pa);
+            if let Some(hashes) = self.hashes.as_deref_mut() {
+                hashes[key] = 0;
+            }
         }
     }
     pub fn page_hash(&mut self, pa: usize) -> (u64, bool) {
         let key = self.index(pa);
-        let cached = self.hashes[key];
+        let cached = self.hashes.as_deref().unwrap()[key];
         if cached != 0 {
             return (cached, true);
         }
@@ -113,7 +244,7 @@ impl Pool {
             h ^= h >> 30;
         }
         h = splitmix64(h) | 1;
-        self.hashes[key] = h;
+        self.hashes.as_deref_mut().unwrap()[key] = h;
         (h, false)
     }
 }
@@ -150,6 +281,23 @@ impl Pages {
             }
         }
     }
+    // The planner has checked the immutable image and task identity. Apply
+    // a captured private chunk without binding or running the worker.
+    pub fn apply_patch(&mut self, pool: &mut Pool, offset: usize, data: &[u64]) {
+        let page = &mut self.frames[offset / PAGE];
+        let at = offset % PAGE;
+        debug_assert!(
+            *page != 0 && at.is_multiple_of(8) && at + core::mem::size_of_val(data) <= PAGE
+        );
+        if pool.refs(*page) > 1 {
+            let copy = pool.copy(*page);
+            pool.release(*page);
+            pool.copied += 1;
+            *page = copy;
+        }
+        pool.invalidate_hash(*page);
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), (*page + at) as *mut u64, data.len()) }
+    }
     /// Across harts there is no shared writable page or shared allocator.
     pub fn import(&mut self, pool: &mut Pool, src: Self) {
         self.release(pool);
@@ -185,6 +333,7 @@ impl Shared {
         }
     }
     pub fn import(&mut self, pool: &mut Pool, src: Self) {
+        self.release(pool);
         for (dst, old) in self.frames.iter_mut().zip(src.frames) {
             if old != 0 {
                 *dst = pool.copy(old)
@@ -206,12 +355,17 @@ pub fn shared_slot(va: usize) -> Option<usize> {
 const EXTRA: usize = 2;
 const MAX_ELF: usize = 2 * 1024 * 1024;
 const END: usize = 0x401e0000;
-const MAX_PAGES: usize = (EXTRA + 1) * ((END - IMAGE) / PAGE + STACK)
-    + (N + 1) * 4
-    + 8
-    + (1 + crate::versions::MARKS) * SHARED_PAGES
-    + (1 + N * (1 + crate::versions::MARKS)) * SLOTS;
+const TEMPLATE_PAGES: usize = (END - IMAGE) / PAGE + STACK;
+const TABLE_PAGES: usize = (N + 1) * 4 + 8;
+const GROUP_PAGES: usize = SHARED_PAGES + N * SLOTS + crate::history::BLOCKS + crate::disk::PAGES;
+const MAX_PAGES: usize = (EXTRA + 1) * TEMPLATE_PAGES
+    + TABLE_PAGES
+    + SLOTS
+    + (1 + crate::versions::MARKS + lk::branch::CAPACITY) * GROUP_PAGES;
 const _: () = assert!(MAX_PAGES <= COUNT);
+const _: () = assert!(TEMPLATE_PAGES + TABLE_PAGES + GROUP_PAGES <= WORKER_COUNT);
+const _: () = assert!(WORKER_COUNT <= COUNT);
+const _: () = assert!(ARENA + (COUNT + (crate::HARTS - 1) * WORKER_COUNT) * PAGE <= 0x8400_0000);
 extern "C" {
     static mut __elf_staging: [u8; MAX_ELF];
     static __text_start: u8;
@@ -238,6 +392,7 @@ impl Table {
 
 #[derive(Clone, Copy)]
 pub struct Program {
+    signature: u64,
     template: [usize; 512],
     offsets: [usize; SLOTS],
     count: usize,
@@ -261,6 +416,8 @@ pub struct Vm {
     boot: Program,
     pub extra: Catalog,
     pub pinned: usize,
+    // Only hart 0 exposes this immutable region to its U-mode controller.
+    input: Option<&'static [u8]>,
     tables: [Table; N + 1],
 }
 fn set(table: usize, idx: usize, pa: usize, flags: usize) {
@@ -284,6 +441,7 @@ fn page_base(entry: usize) -> usize {
 
 impl Program {
     const EMPTY: Self = Self {
+        signature: 0,
         template: [0; 512],
         offsets: [0; SLOTS],
         count: 0,
@@ -313,6 +471,18 @@ impl Program {
     }
     pub fn executable(&self, va: usize) -> bool {
         va & 1 == 0 && index(va).is_some_and(|i| self.template[i] & X != 0)
+    }
+    pub fn read_exec_u16(&self, va: usize) -> Option<u16> {
+        if va & 1 != 0 {
+            return None;
+        }
+        let idx = index(va)?;
+        let slot = self.template[idx];
+        if slot & X == 0 {
+            return None;
+        }
+        let pa = page_base(slot) + (va & MASK);
+        Some(unsafe { ptr::read(pa as *const u16) })
     }
     fn slot(&self, va: usize) -> Option<usize> {
         let i = index(va)?;
@@ -406,22 +576,37 @@ impl Vm {
         boot: Program::EMPTY,
         extra: Catalog::EMPTY,
         pinned: 0,
+        input: None,
         tables: [Table::EMPTY; N + 1],
     };
-    pub fn init(&mut self, hart: usize, img: &[u8]) -> Result<(), &'static str> {
-        self.pool.base = ARENA + hart * COUNT * PAGE;
-        if img.starts_with(b"LKB1") {
-            // Optional boot layout. The three u32 lengths (little endian)
-            // refer to independent, unmodified, contiguous ELF files.
-            if img.len() < 16 {
+    pub fn init(&mut self, hart: usize, img: &'static [u8]) -> Result<(), &'static str> {
+        self.pool.base = ARENA
+            + if hart == 0 {
+                0
+            } else {
+                (COUNT + (hart - 1) * WORKER_COUNT) * PAGE
+            };
+        unsafe { self.pool.init(hart) };
+        if img.starts_with(b"LKB1") || img.starts_with(b"LKB2") {
+            let has_input = img.starts_with(b"LKB2");
+            let header = if has_input { 20 } else { 16 };
+            if img.len() < header {
                 return Err("incomplete boot header");
             }
             let lengths = [u32_at(img, 4), u32_at(img, 8), u32_at(img, 12)];
-            if lengths[0] == 0 || lengths[1] == 0 || lengths.iter().sum::<usize>() != img.len() - 16
+            let input_len = if has_input { u32_at(img, 16) } else { 0 };
+            if lengths[0] == 0
+                || (!has_input && lengths[1] == 0)
+                || (lengths[1] == 0 && lengths[2] != 0)
+                || input_len > lk::INPUT_MAX
+                || lengths.iter().sum::<usize>() + input_len != img.len() - header
             {
                 return Err("boot image lengths");
             }
-            let mut rest = &img[16..];
+            let (mut rest, payload) = img[header..].split_at(img.len() - header - input_len);
+            if has_input && hart == 0 {
+                self.input = Some(payload);
+            }
             self.boot.install(&mut self.pool, &rest[..lengths[0]])?;
             if hart == 0 {
                 rest = &rest[lengths[0]..];
@@ -484,12 +669,52 @@ impl Vm {
         crate::arch::fence_all();
         Ok(())
     }
+    /// The initrd starts above every hart's arena and is never reused.
+    /// No guest pointer or file format is needed for a bounded input read.
+    pub fn input(&self, offset: usize) -> Reply {
+        let data = self.input.unwrap_or_default();
+        let Some(rest) = data.get(offset..) else {
+            return Reply::error(err::RANGE);
+        };
+        let n = rest.len().min(32);
+        let mut buf = [0u8; 32];
+        buf[..n].copy_from_slice(&rest[..n]);
+        Reply::data(
+            data.len(),
+            n,
+            u64_at(&buf, 0),
+            u64_at(&buf, 8),
+            u64_at(&buf, 16),
+            u64_at(&buf, 24),
+        )
+    }
     pub fn program(&self, image: usize) -> Option<&Program> {
         if image == 0 {
             Some(&self.boot)
         } else {
             self.extra.items[..self.extra.len].get(image - 1)
         }
+    }
+    /// The initial program pages are immutable, including those used to
+    /// seed writable data. Hash only on first use by the controller's ADAPT.
+    pub fn program_signature(&mut self, image: usize) -> u64 {
+        let p = if image == 0 {
+            &mut self.boot
+        } else {
+            &mut self.extra.items[image - 1]
+        };
+        if p.signature == 0 {
+            let mut key = splitmix64(p.entry as u64);
+            for (index, &pte) in p.template.iter().enumerate() {
+                if pte != 0 {
+                    let (hash, _) = self.pool.page_hash(page_base(pte));
+                    let layout = ((index * PAGE) | (pte & MASK)) as u64;
+                    key = splitmix64(key ^ layout).wrapping_add(hash);
+                }
+            }
+            p.signature = key | 1;
+        }
+        p.signature
     }
     pub fn info(&self, image: usize) -> Reply {
         let Some(p) = self.program(image) else {
@@ -568,6 +793,53 @@ impl Vm {
     pub fn satp(&self, id: usize) -> usize {
         (8usize << 60) | ((id + 1) << 44) | (self.tables[id].root >> 12)
     }
+    pub fn read_insn(&self, image: usize, pc: usize) -> Option<(u32, usize)> {
+        let p = self.program(image)?;
+        let lo = p.read_exec_u16(pc)?;
+        if lo & 3 != 3 {
+            Some((lo as u32, 2))
+        } else {
+            let hi = p.read_exec_u16(pc.checked_add(2)?)?;
+            Some(((lo as u32) | ((hi as u32) << 16), 4))
+        }
+    }
+    pub fn ensure_shared_writable(&mut self, shared: &mut Shared, page: usize) -> usize {
+        if shared.frames[page] == 0 {
+            shared.frames[page] = self.pool.alloc();
+        } else {
+            let pa = shared.frames[page];
+            if self.pool.refs(pa) > 1 {
+                shared.frames[page] = self.pool.copy(pa);
+                self.pool.release(pa);
+                self.pool.copied += 1;
+            }
+        }
+        let pa = shared.frames[page];
+        self.pool.invalidate_hash(pa);
+        pa
+    }
+    pub fn read_shared_bytes(shared: &Shared, offset: usize, dst: &mut [u8]) {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let off = offset + i;
+            let page = off / PAGE;
+            let in_page = off % PAGE;
+            let pa = shared.frames[page];
+            *slot = if pa == 0 {
+                0
+            } else {
+                unsafe { ptr::read((pa + in_page) as *const u8) }
+            };
+        }
+    }
+    pub fn write_shared_bytes(&mut self, shared: &mut Shared, offset: usize, src: &[u8]) {
+        for (i, &byte) in src.iter().enumerate() {
+            let off = offset + i;
+            let page = off / PAGE;
+            let in_page = off % PAGE;
+            let pa = self.ensure_shared_writable(shared, page);
+            unsafe { ptr::write((pa + in_page) as *mut u8, byte) };
+        }
+    }
     pub fn bind(&mut self, id: usize, image: usize, pages: &Pages) {
         let p = if image == 0 {
             &self.boot
@@ -597,45 +869,9 @@ impl Vm {
                 dirty = true;
             }
         }
-        for s in 0..SHARED_PAGES {
-            let idx = (SHARED - IMAGE) / PAGE + s;
-            let prev = unsafe { ptr::read((table.leaf as *const usize).add(idx)) };
-            if prev != 0 {
-                unsafe { ptr::write((table.leaf as *mut usize).add(idx), 0) };
-                dirty = true;
-            }
-        }
         if dirty {
             crate::arch::fence_asid(id + 1);
         }
-    }
-    pub fn resolve_shared(
-        &mut self,
-        id: usize,
-        shared: &mut Shared,
-        va: usize,
-        write: bool,
-    ) -> Option<usize> {
-        let s = shared_slot(va)?;
-        let idx = (SHARED - IMAGE) / PAGE + s;
-        let leaf = self.tables[id].leaf;
-        if shared.frames[s] == 0 {
-            shared.frames[s] = self.pool.alloc();
-        }
-        if write {
-            let pa = shared.frames[s];
-            if self.pool.refs(pa) > 1 {
-                shared.frames[s] = self.pool.copy(pa);
-                self.pool.release(pa);
-                self.pool.copied += 1;
-            }
-            self.pool.invalidate_hash(shared.frames[s]);
-            set(leaf, idx, shared.frames[s], R | W | U | AD);
-        } else {
-            set(leaf, idx, shared.frames[s], R | U | AD);
-        }
-        crate::arch::fence_page(va & !MASK, id + 1);
-        Some(s)
     }
     pub fn clock(&self, id: usize, quanta: usize, ticks: usize) {
         let clk = self.tables[id].clock as *mut usize;
@@ -703,6 +939,77 @@ impl Vm {
             let n = dst.len().min(PAGE - offset);
             unsafe { ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), n) }
             dst = &mut dst[n..];
+            va += n;
+        }
+        Some(())
+    }
+    pub fn read_task(&self, id: usize, mut va: usize, mut dst: &mut [u8]) -> Option<()> {
+        while !dst.is_empty() {
+            let i = index(va)?;
+            let pte = unsafe { ptr::read((self.tables[id].leaf as *const usize).add(i)) };
+            if pte & (R | U | 1) != R | U | 1 {
+                return None;
+            }
+            let offset = va & MASK;
+            let addr = ((pte >> 10) << 12) + offset;
+            let n = dst.len().min(PAGE - offset);
+            unsafe { ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), n) }
+            dst = &mut dst[n..];
+            va += n;
+        }
+        Some(())
+    }
+    pub fn private_cost(
+        &self,
+        image: usize,
+        pages: &Pages,
+        mut va: usize,
+        mut len: usize,
+    ) -> Option<usize> {
+        let p = self.program(image)?;
+        let mut copies = 0;
+        while len != 0 {
+            let k = p.slot(va)?;
+            copies += usize::from(self.pool.refs(pages.frames[k]) > 1);
+            let n = len.min(PAGE - (va & MASK));
+            va = va.checked_add(n)?;
+            len -= n;
+        }
+        Some(copies)
+    }
+    pub fn write_task(
+        &mut self,
+        id: usize,
+        image: usize,
+        pages: &mut Pages,
+        mut va: usize,
+        mut src: &[u8],
+    ) -> Option<()> {
+        let p = if image == 0 {
+            &self.boot
+        } else {
+            self.extra.items[..self.extra.len].get(image - 1)?
+        };
+        self.private_cost(image, pages, va, src.len())?;
+        let leaf = self.tables[id].leaf;
+        while !src.is_empty() {
+            let k = p.slot(va)?;
+            let idx = p.offsets[k];
+            let mut pa = pages.frames[k];
+            if self.pool.refs(pa) > 1 {
+                let copy = self.pool.copy(pa);
+                self.pool.release(pa);
+                pages.frames[k] = copy;
+                self.pool.copied += 1;
+                pa = copy;
+                set(leaf, idx, pa, R | W | U | AD);
+                crate::arch::fence_page(va & !MASK, id + 1);
+            }
+            self.pool.invalidate_hash(pa);
+            let offset = va & MASK;
+            let n = src.len().min(PAGE - offset);
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), (pa + offset) as *mut u8, n) };
+            src = &src[n..];
             va += n;
         }
         Some(())

@@ -1,0 +1,16 @@
+{
+  "cases": [
+    {
+      "name": "missing-init",
+      "tasks": [{"image": 1, "arg": 0, "priority": 9}, {"image": 2, "arg": 0}],
+      "actions": [{"advance": 2}, {"advance": 2}, {"advance": 2}],
+      "goal": {"kind": "fault", "task": 2, "image": 2, "object": 2}
+    },
+    {
+      "name": "early-read",
+      "tasks": [{"image": 1, "arg": 0, "priority": 9}, {"image": 2, "arg": 1}],
+      "actions": [{"advance": 2}, {"advance": 2}, {"advance": 2}, {"advance": 1}, {"advance": 1}],
+      "goal": {"kind": "race", "task": 1, "image": 1, "write": 1, "peers": 2}
+    }
+  ]
+}

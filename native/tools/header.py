@@ -37,6 +37,20 @@ static inline lk_reply_t lk_raw(lk_word op, lk_word p0, lk_word p1, lk_word p2,
     return (lk_reply_t){(intptr_t)a0,a1,a2,a3,a4,a5,a6};
 }
 
+
+static inline lk_reply_t lk_guard(const lk_word *plans, lk_word count, lk_word max_steps,
+                                  lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_GUARD,(lk_word)plans,count,max_steps,budget_us,watch,expected);
+}
+static inline lk_word lk_guard_plan(lk_word strategy, const lk_word *prefix, size_t n) {
+    if (strategy<LK_POLICY_FIXED || strategy>LK_POLICY_EDF || n>LK_GUARD_PREFIX) return 0;
+    lk_word plan = strategy;
+    for (size_t i=0;i<n;i++) {
+        if (prefix[i]<1 || prefix[i]>8) return 0;
+        plan |= prefix[i] << (8+4*i);
+    }
+    return plan;
+}
 static inline lk_reply_t lk_spawn(lk_entry_t entry, lk_word arg, lk_word priority,
                                   lk_word deadline, lk_word parked) {
     return lk_raw(LK_OP_SPAWN,(lk_word)entry,arg,priority,deadline,parked,0);
@@ -89,7 +103,32 @@ def generate():
         lines.append(f"static inline lk_reply_t lk_{name}({parameters}) {{")
         lines.append(f"    return lk_raw(LK_OP_{op},{args});")
         lines.append("}")
-    lines.append("""static inline lk_reply_t lk_step(lk_word strategy) {
+    lines.append("""static inline intptr_t lk_read_input(lk_word offset, void *dest, size_t len) {
+    uint8_t *buf = (uint8_t *)dest;
+    size_t done = 0;
+    for (;;) {
+        lk_reply_t r = lk_input(offset);
+        if (r.code) return r.code;
+        lk_word w[4] = {r.c,r.d,r.e,r.f};
+        size_t n = r.b < len-done ? r.b : len-done;
+        for (size_t i=0; i<n; i++) buf[done+i]=(uint8_t)(w[i/8]>>((i%8)*8));
+        done += n;
+        offset += n;
+        if (done == len || !n || offset >= r.a) return (intptr_t)done;
+    }
+}
+static inline lk_reply_t lk_merge_set(const lk_word *ids, lk_word count, lk_word flags) {
+    return lk_branch_merge((lk_word)ids,count,flags|LK_MERGE_LIST);
+}
+static inline lk_reply_t lk_first_conflict(lk_word last, lk_word count) {
+    if (!count || count > last) return (lk_reply_t){.code=LK_ERR_ARG};
+    for (lk_word i=count;i;i--) {
+        lk_reply_t hit=lk_trace(last-i+1,5);
+        if (hit.code || hit.a) return hit;
+    }
+    return (lk_reply_t){0};
+}
+static inline lk_reply_t lk_step(lk_word strategy) {
     return lk_run(strategy,LK_EVENT_NONE,0,LK_ANY,1,0);
 }
 static inline lk_reply_t lk_finish(lk_word strategy) {

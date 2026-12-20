@@ -1,12 +1,59 @@
 # 龙核 LongKernel
 
-**当前 Native 内核和 SDK 均为 1.2.0，外部接口为 ABI 1.2。** 直接读 [内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
+**当前 Native 内核和 SDK 均为 1.13.0，外部接口为 ABI 1.13。** 直接读 [部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
+
+用 `python kernel.py run slice --prebuilt --harts 4` 观察一个任务与主线冲突时，内核如何保留另外七个任务。在 `prefix` 实验里，同一个任务的早期进度也能留下，回到主线后从保留的寄存器和私有页继续运行。见[部分合并实验](dist/native/checks/slices.md)。
+
+用 `python kernel.py run merge --prebuilt --harts 4` 看内核把两条分支各自写的字节交给主线，合并后任务直接读出 42。共同祖先留下的消息只保留一次。控制程序可先查看冲突和顺序，再决定是否应用和提交。见[实验记录](dist/native/checks/merges.md)。
+
+[CONTEXT 和 CONDITION](native/sdk/CONTEXT.md) 允许相互冲突的约束共存。内核从试验中提取每条边的适用条件，再按当前共享数据选图。使用同一个新文件连续启动四次，观察[首次组合出的依赖图](dist/native/checks/context.md)。
 
 ```powershell
+python kernel.py run switch --prebuilt --harts 4 --conditions build/native/switch.json
+python kernel.py run switch --prebuilt --harts 1 --conditions build/native/switch.json
+python kernel.py run switch --prebuilt --harts 2 --conditions build/native/switch.json
+python kernel.py run switch --prebuilt --harts 3 --conditions build/native/switch.json
+```
+
+[GRAPH 和 GRAPH_INFO](native/sdk/GRAPH.md) 把已学到的写入与读取关系组合成依赖图。A → B → C → A 形成环时，内核自己选择要暂时放开的边，逐个试跑并做读值对照。用一个新文件连续运行下面三次，观察[保留分歧、淘汰一条规则、直接按图调度](dist/native/checks/graph.md)。
+
+```powershell
+python kernel.py run knot --prebuilt --harts 4 --rules build/native/knot.json
+python kernel.py run knot --prebuilt --harts 1 --rules build/native/knot.json
+python kernel.py run knot --prebuilt --harts 2 --rules build/native/knot.json
+```
+
+[INFER 和 RULE](native/sdk/INFER.md) 让内核从失败、成功和一次隔离对照中推断“先写入再读取”的约束。下面两次启动会改变任务编号和优先级。使用新的 JSON 路径，看看[同一条规则如何适配四种布局](dist/native/checks/inference.md)。
+
+```powershell
+python kernel.py run precedence --prebuilt --harts 4 --rules build/native/precedence.json
+python kernel.py run precedence --prebuilt --harts 1 --rules build/native/precedence.json
+```
+
+[ADAPT 和 HINT](native/sdk/ADAPT.md) 让内核记住上次通过的调度顺序。下次在第一次派发之前就试它，猜错会回滚。用新文件启动四核，再带同一份经验启动单核，可以对照[两次启动的实测结果](dist/native/checks/learning.md)。
+
+```powershell
+python kernel.py run relay --prebuilt --harts 4 --hints build/native/relay.json
+python kernel.py run relay --prebuilt --harts 1 --hints build/native/relay.json
+```
+
+用 [GUARD 和 ATTEMPT](native/sdk/GUARD.md) 可以让内核在指定的执行区间里自动回滚、换序并采纳通过的分支。先跑 `resume` 看活任务如何接着执行，再用 `rescue` 对照[归档中的锁环与竞态](dist/native/checks/recovery.md)。
+
+```powershell
+python kernel.py run resume --prebuilt --harts 4
+python kernel.py rescue dist/native/checks/counterexample.lkr --harts 4 -o build/native/rescue.json
+python kernel.py replay dist/native/checks/counterexample.lkr --harts 1
+python kernel.py analyze dist/native/checks/counterexample.lkr --harts 4 -o build/native/analysis.md
+python kernel.py run cause-c --prebuilt
+python kernel.py run snapshots --prebuilt --harts 4
 python kernel.py run one --prebuilt
 python kernel.py run hunt --harts 4 --prebuilt
 python kernel.py run checker --module racer-c --harts 4 --prebuilt
 python kernel.py run shared --prebuilt
+python kernel.py run subpage --harts 4 --prebuilt
+python kernel.py run history --harts 4 --prebuilt
+python kernel.py run retry --fail-write 1 --prebuilt
+python kernel.py report native/probes/checker.rs --module native/probes/racer.c --harts 4
 python kernel.py run cancel --harts 4 --prebuilt
 python kernel.py run race --harts 4 --prebuilt
 python kernel.py run bridge --module foreign-c --module foreign --harts 4 --prebuilt

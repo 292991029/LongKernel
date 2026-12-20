@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "name": "race-with-noise",
+      "tasks": [
+        {"image": 1, "arg": 0, "priority": 6},
+        {"image": 1, "arg": 1, "priority": 5},
+        {"image": 1, "arg": 12}
+      ],
+      "actions": [{"advance": 3}, {"advance": 2}, {"advance": 1}, {"advance": 1}, {"advance": 2}],
+      "goal": {"kind": "race", "task": 2, "peers": 1}
+    }
+  ]
+}

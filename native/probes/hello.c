@@ -6,7 +6,7 @@ static volatile lk_word zeroed[600];
 __attribute__((section(".text.entry"),noreturn))
 void _start(void) {
     lk_reply_t info = lk_info(LK_ABI_MAJOR);
-    if (info.code || info.a != LK_ABI_MAJOR || info.b != LK_ABI_MINOR || !info.d ||
+    if (info.code || info.a != LK_ABI_MAJOR || !(info.c & LK_FEATURE_DISPATCH) || !info.d ||
         initialized != 42 || zeroed[599] || lk_info(45).code != LK_ERR_VERSION)
         lk_exit(1);
     zeroed[599] = 74;

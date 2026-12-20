@@ -1,4 +1,7 @@
-use core::{fmt, ptr};
+use core::{
+    fmt, ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const BASE: usize = 0x1000_0000;
 const STATUS: usize = BASE + 5;
@@ -93,9 +96,18 @@ impl fmt::Write for Console {
     }
 }
 
+static PRINT_LOCK: AtomicBool = AtomicBool::new(false);
+
 pub fn print(args: fmt::Arguments<'_>) {
     use fmt::Write;
+    while PRINT_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
     let _ = Console.write_fmt(args);
+    PRINT_LOCK.store(false, Ordering::Release);
 }
 
 #[macro_export]

@@ -34,6 +34,7 @@ impl Conflict {
 
 #[derive(Clone, Copy)]
 pub struct Record {
+    pub branch: usize,
     pub seq: usize,
     pub parent: usize,
     pub actor: usize,
@@ -69,6 +70,7 @@ pub struct Record {
 }
 impl Record {
     pub const EMPTY: Self = Self {
+        branch: 0,
         seq: 0,
         parent: 0,
         actor: 0,
@@ -182,35 +184,57 @@ impl Record {
     }
 }
 pub struct Trace {
-    ring: [Record; CAP],
+    ring: Option<&'static mut [Record]>,
     pub sequence: usize,
 }
 impl Trace {
     pub const EMPTY: Self = Self {
-        ring: [Record::EMPTY; CAP],
+        ring: None,
         sequence: 0,
     };
+    pub unsafe fn init(&mut self, hart: usize) {
+        static mut MAIN_RING: [Record; CAP] = [Record::EMPTY; CAP];
+        static mut WORKER_RINGS: [[Record; crate::parallel::TRIAL_STEPS + 1]; crate::HARTS - 1] =
+            [[Record::EMPTY; crate::parallel::TRIAL_STEPS + 1]; crate::HARTS - 1];
+        self.ring = Some(if hart == 0 {
+            &mut *core::ptr::addr_of_mut!(MAIN_RING)
+        } else {
+            &mut (*core::ptr::addr_of_mut!(WORKER_RINGS))[hart - 1]
+        });
+    }
     pub fn first(&self) -> usize {
         (self.sequence + 1).saturating_sub(CAP).max(1)
     }
     pub fn add(&mut self, mut record: Record) -> usize {
         self.sequence += 1;
         record.seq = self.sequence;
-        self.ring[record.seq % CAP] = record;
+        let ring = self.ring.as_deref_mut().unwrap();
+        let cap = ring.len();
+        ring[record.seq % cap] = record;
         self.sequence
     }
     pub fn read(&self, seq: usize, part: usize) -> Reply {
         if seq == 0 || seq > self.sequence {
             return Reply::error(err::NOENT);
         }
-        let r = &self.ring[seq % CAP];
+        let ring = self.ring.as_deref().unwrap();
+        let r = &ring[seq % ring.len()];
         if r.seq != seq {
             return Reply::error(err::STALE);
         }
         r.part(part)
     }
+    pub fn owner(&self, seq: usize) -> Reply {
+        let r = self.read(seq, 0);
+        if r.code != 0 {
+            return r;
+        }
+        let ring = self.ring.as_deref().unwrap();
+        Reply::one(ring[seq % ring.len()].branch)
+    }
     pub fn copy_prefix(&self, to: &mut [Record]) {
         // A parallel trial is always shorter than one full ring.
-        to.copy_from_slice(&self.ring[1..1 + to.len()]);
+        let ring = self.ring.as_deref().unwrap();
+        to.copy_from_slice(&ring[1..1 + to.len()]);
     }
 }

@@ -9,6 +9,8 @@ use lk::{self as k, event as e, policy as p, state, stop};
 use search::*;
 
 const MAX_DEPTH: usize = 24;
+// The regression adds one unrelated initial dispatch to the search path.
+const PATH_CAP: usize = MAX_DEPTH + 1;
 const MAX_SNAPS: usize = 6;
 
 fn has_cycle(count: usize) -> bool {
@@ -26,20 +28,76 @@ fn has_cycle(count: usize) -> bool {
     false
 }
 
-fn replay_check(root: usize, path: &[u8], want_race: bool, want_cycle: bool, count: usize) -> bool {
+#[derive(Clone, Copy)]
+enum Witness {
+    Race { actor: usize, hit: k::Reply },
+    Cycle,
+}
+
+// A host can pass these exact spawn arguments to a different, search-free
+// controller on a later boot. No task program knows this protocol.
+fn setup_case(name: &str, tasks: [(usize, usize); 3]) {
+    for (arg, priority) in tasks {
+        let id = k::spawn_image(1, arg, priority, 0, false)
+            .result()
+            .unwrap()
+            .a;
+        k::println!(
+            "LKTASK {} task={} image=1 arg={} priority={} deadline=0 parked=0",
+            name,
+            id,
+            arg,
+            priority
+        );
+    }
+}
+
+fn replay_check(root: usize, path: &[u8], target: Witness, count: usize, log: bool) -> bool {
     k::restore(root, 0).result().unwrap();
-    for &tid in path {
+    let scenario = if matches!(target, Witness::Race { .. }) {
+        "race"
+    } else {
+        "cycle"
+    };
+    if log {
+        let d = k::digest(0).result().unwrap();
+        k::println!("LKROOT {} digest={:016x}{:016x}", scenario, d.a, d.b);
+    }
+    for (index, &tid) in path.iter().enumerate() {
         let t = tid as usize;
         if k::task(t).a != state::READY {
             return false;
         }
-        let r = k::pick(t, 0).result().unwrap();
-        let tr4 = k::trace(k::head().a, 4);
-        if want_race && tr4.f != 0 {
-            return true;
+        let r = k::advance(t, 64).result().unwrap();
+        if r.a == stop::STEPS {
+            return false;
         }
-        if want_cycle && has_cycle(count) {
-            return true;
+        let seq = k::head().a;
+        let hit = k::first_conflict(seq, r.e).result().unwrap();
+        if log {
+            let image = k::links(t).result().unwrap().a;
+            let ip = if hit.a != 0 {
+                hit.a
+            } else {
+                k::trace(seq, 2).result().unwrap().b
+            };
+            let d = k::digest(0).result().unwrap();
+            k::println!(
+                "REPLAY {} step={} task={} image={} event={} op={} ip={:#x} conflict={} addr={:#x} page={} write={} peers={} object={} digest={:016x}{:016x}",
+                scenario, index + 1, t, image, r.c, k::op::ADVANCE, ip, (hit.a != 0) as usize,
+                hit.b, hit.c, hit.d, hit.e, r.d, d.a, d.b
+            );
+        }
+        match target {
+            Witness::Race {
+                actor,
+                hit: expected,
+            } if hit.a != 0 => {
+                // Do not replace the original conflict with a different race.
+                return t == actor && hit == expected;
+            }
+            Witness::Cycle if has_cycle(count) => return true,
+            _ => {}
         }
         if r.a == stop::FAULT {
             return false;
@@ -52,13 +110,12 @@ fn shrink_path(
     root: usize,
     raw: &[u8],
     count: usize,
-    want_race: bool,
-    want_cycle: bool,
-    out: &mut [u8; MAX_DEPTH],
+    target: Witness,
+    out: &mut [u8; PATH_CAP],
 ) -> usize {
-    let mut len = raw.len().min(MAX_DEPTH);
+    let mut len = raw.len();
     out[..len].copy_from_slice(&raw[..len]);
-    let mut tmp = [0u8; MAX_DEPTH];
+    let mut tmp = [0u8; PATH_CAP];
     // First try dropping all steps of each task.
     for tid in 1..=count {
         let mut n = 0;
@@ -68,7 +125,7 @@ fn shrink_path(
                 n += 1;
             }
         }
-        if n < len && replay_check(root, &tmp[..n], want_race, want_cycle, count) {
+        if n < len && replay_check(root, &tmp[..n], target, count, false) {
             out[..n].copy_from_slice(&tmp[..n]);
             len = n;
         }
@@ -84,7 +141,7 @@ fn shrink_path(
                 n += 1;
             }
         }
-        if replay_check(root, &tmp[..n], want_race, want_cycle, count) {
+        if replay_check(root, &tmp[..n], target, count, false) {
             out[..n].copy_from_slice(&tmp[..n]);
             len = n;
         }
@@ -285,7 +342,7 @@ fn check_search(harts: usize) {
             assert!(search.len > 2);
         }
         k::println!(
-            "checker direct={} search={} conflict_pc={:#x}",
+            "checker direct={} search={} conflict_pc={:#x} pc_image=0",
             direct,
             search.len,
             search.race_pc
@@ -330,13 +387,11 @@ pub extern "C" fn _start(_major: usize, _minor: usize, harts: usize, modules: us
     assert_eq!(k::reset().a, base);
 
     // Test B: Black-box shared-memory Data Race hunt + counterexample shrinker.
-    k::spawn_image(1, 0, 6, 0, false).result().unwrap();
-    k::spawn_image(1, 1, 5, 0, false).result().unwrap();
-    k::spawn_image(1, 2, 1, 0, false).result().unwrap();
+    setup_case("race", [(0, 6), (1, 5), (2, 1)]);
     let pre_b = k::save().result().unwrap();
-    let mut raw_b = [0u8; MAX_DEPTH];
+    let mut raw_b = [0u8; PATH_CAP];
     let raw_b_len;
-    let race_pc;
+    let race_seq;
     let mut cancelled = 0usize;
     if harts >= 4 {
         let cfg = p::FIXED
@@ -359,11 +414,10 @@ pub extern "C" fn _start(_major: usize, _minor: usize, harts: usize, modules: us
         }
         assert!(cancelled >= 1);
         k::adopt(winner).result().unwrap();
-        let race_seq = k::trace(k::head().a, 0).b;
+        race_seq = k::trace(k::head().a, 0).b;
         let tr4 = k::trace(race_seq, 4);
         assert_eq!(tr4.f, 1);
-        race_pc = k::trace(race_seq, 5).result().unwrap().a;
-        assert!((0x4000_0000..0x401e_0000).contains(&race_pc));
+
         raw_b[0] = 3; // prepend distractor step so shrinker proves removal
         let mut rest = [0u8; MAX_DEPTH];
         let rlen = collect_actors(pre_b.b, &mut rest);
@@ -375,28 +429,31 @@ pub extern "C" fn _start(_major: usize, _minor: usize, harts: usize, modules: us
         let mut ch = Checker::new(true);
         assert!(ch.run(after_noise.a));
         assert_eq!(ch.bug, stop::RACE);
-        race_pc = ch.race_pc;
-        assert!((0x4000_0000..0x401e_0000).contains(&race_pc));
+        race_seq = k::head().a;
+        assert_eq!(ch.race_pc, k::trace(race_seq, 5).a);
         raw_b[0] = 3;
         raw_b[1..1 + ch.len].copy_from_slice(&ch.path[..ch.len]);
         raw_b_len = 1 + ch.len;
     }
-    let mut shrunk_b = [0u8; MAX_DEPTH];
-    let shrunk_b_len = shrink_path(pre_b.a, &raw_b[..raw_b_len], 3, true, false, &mut shrunk_b);
+    let actor = k::trace(race_seq, 0).result().unwrap().c;
+    let image = k::links(actor).result().unwrap().a;
+    let hit = k::trace(race_seq, 5).result().unwrap();
+    assert!((k::IMAGE..k::SHARED).contains(&hit.a));
+    let target = Witness::Race { actor, hit };
+    let mut shrunk_b = [0u8; PATH_CAP];
+    let shrunk_b_len = shrink_path(pre_b.a, &raw_b[..raw_b_len], 3, target, &mut shrunk_b);
     assert!(shrunk_b_len < raw_b_len);
     assert!(replay_check(
         pre_b.a,
         &shrunk_b[..shrunk_b_len],
-        true,
-        false,
-        3
+        target,
+        3,
+        true
     ));
     assert_eq!(k::reset().a, base);
 
     // Test C: Black-box C AB-BA deadlock hunt + shrinker.
-    k::spawn_image(1, 10, 10, 0, false).result().unwrap();
-    k::spawn_image(1, 11, 5, 0, false).result().unwrap();
-    k::spawn_image(1, 12, 1, 0, false).result().unwrap();
+    setup_case("cycle", [(10, 10), (11, 5), (12, 1)]);
     let root_c = k::save().result().unwrap();
     assert_eq!(k::finish(p::FIXED).a, stop::FINISHED);
     k::restore(root_c.a, 0).result().unwrap();
@@ -406,26 +463,33 @@ pub extern "C" fn _start(_major: usize, _minor: usize, harts: usize, modules: us
     let mut dl = Checker::new(false);
     assert!(dl.run(noise_c.a));
     assert_eq!(dl.bug, stop::BLOCKED);
-    let mut raw_c = [0u8; MAX_DEPTH];
+    let mut raw_c = [0u8; PATH_CAP];
     raw_c[0] = 3;
     raw_c[1..1 + dl.len].copy_from_slice(&dl.path[..dl.len]);
     let raw_c_len = 1 + dl.len;
-    let mut shrunk_c = [0u8; MAX_DEPTH];
-    let shrunk_c_len = shrink_path(root_c.a, &raw_c[..raw_c_len], 3, false, true, &mut shrunk_c);
+    let mut shrunk_c = [0u8; PATH_CAP];
+    let shrunk_c_len = shrink_path(
+        root_c.a,
+        &raw_c[..raw_c_len],
+        3,
+        Witness::Cycle,
+        &mut shrunk_c,
+    );
     assert!(shrunk_c_len < raw_c_len);
     assert!(replay_check(
         root_c.a,
         &shrunk_c[..shrunk_c_len],
-        false,
-        true,
-        3
+        Witness::Cycle,
+        3,
+        true
     ));
     assert_eq!((k::links(1).d, k::links(2).d), (2, 1));
     assert_eq!(k::reset().a, base);
 
     k::println!(
-        "CHECKER PASS | safe_races=0 sh_rollback=ok race_pc={:#x} race_shrink={}->{} dl_shrink={}->{} harts={} cancelled={}",
-        race_pc,
+        "CHECKER PASS | safe_races=0 sh_rollback=ok race_pc={:#x} pc_image={} race_shrink={}->{} dl_shrink={}->{} harts={} cancelled={}",
+        hit.a,
+        image,
         raw_b_len,
         shrunk_b_len,
         raw_c_len,

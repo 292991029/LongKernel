@@ -12,7 +12,7 @@ typedef struct { intptr_t code; lk_word a,b,c,d,e,f; } lk_reply_t;
 typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 
 #define LK_ABI_MAJOR (1UL)
-#define LK_ABI_MINOR (2UL)
+#define LK_ABI_MINOR (13UL)
 #define LK_IMAGE (0x40000000UL)
 #define LK_SHARED (0x401e0000UL)
 #define LK_SHARED_PAGES (2UL)
@@ -20,6 +20,7 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_STACK_END (0x40200000UL)
 #define LK_ANY (0xffffffffffffffffUL)
 #define LK_ROOT (0UL)
+#define LK_INPUT_MAX (65536UL)
 
 #define LK_OP_INFO (0x4c00UL)
 #define LK_OP_LIMITS (0x4c01UL)
@@ -33,6 +34,9 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_OP_RECV (0x4c09UL)
 #define LK_OP_REPLY (0x4c0aUL)
 #define LK_OP_EMIT (0x4c0bUL)
+#define LK_OP_BLK_READ (0x4c0cUL)
+#define LK_OP_BLK_WRITE (0x4c0dUL)
+#define LK_OP_BLK_FLUSH (0x4c0eUL)
 #define LK_OP_SPAWN (0x4c10UL)
 #define LK_OP_START (0x4c11UL)
 #define LK_OP_TASK (0x4c12UL)
@@ -48,6 +52,7 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_OP_IMAGE_INFO (0x4c1cUL)
 #define LK_OP_PLAN (0x4c1dUL)
 #define LK_OP_LINKS (0x4c1eUL)
+#define LK_OP_INPUT (0x4c1fUL)
 #define LK_OP_SAVE (0x4c20UL)
 #define LK_OP_RESTORE (0x4c21UL)
 #define LK_OP_DROP (0x4c22UL)
@@ -57,10 +62,30 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_OP_TAKE (0x4c26UL)
 #define LK_OP_AFFECTED (0x4c27UL)
 #define LK_OP_DIGEST (0x4c28UL)
+#define LK_OP_DISK (0x4c29UL)
+#define LK_OP_SNAP_STATS (0x4c2aUL)
+#define LK_OP_CAUSE (0x4c2bUL)
+#define LK_OP_ADVANCE (0x4c2cUL)
+#define LK_OP_GUARD (0x4c2dUL)
+#define LK_OP_ATTEMPT (0x4c2eUL)
+#define LK_OP_ADAPT (0x4c2fUL)
 #define LK_OP_RACE (0x4c30UL)
 #define LK_OP_LANE (0x4c31UL)
 #define LK_OP_ADOPT (0x4c32UL)
 #define LK_OP_LANE_TRACE (0x4c33UL)
+#define LK_OP_HINT (0x4c34UL)
+#define LK_OP_INFER (0x4c35UL)
+#define LK_OP_RULE (0x4c36UL)
+#define LK_OP_GRAPH (0x4c37UL)
+#define LK_OP_GRAPH_INFO (0x4c38UL)
+#define LK_OP_CONTEXT (0x4c39UL)
+#define LK_OP_CONDITION (0x4c3aUL)
+#define LK_OP_BRANCH_CREATE (0x4c3bUL)
+#define LK_OP_BRANCH_RUN (0x4c3cUL)
+#define LK_OP_BRANCH_INFO (0x4c3dUL)
+#define LK_OP_BRANCH_CTL (0x4c3eUL)
+#define LK_OP_BRANCH_MERGE (0x4c3fUL)
+#define LK_OP_MERGE_INFO (0x4c40UL)
 
 #define LK_FEATURE_DISPATCH (1UL)
 #define LK_FEATURE_IPC (2UL)
@@ -72,6 +97,216 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_FEATURE_EARLY_STOP (128UL)
 #define LK_FEATURE_DIGEST (256UL)
 #define LK_FEATURE_SHARED (512UL)
+#define LK_FEATURE_SUBPAGE (1024UL)
+#define LK_FEATURE_DISK (2048UL)
+#define LK_FEATURE_SNAP_STATS (4096UL)
+#define LK_FEATURE_CAUSES (8192UL)
+#define LK_FEATURE_BOOT_INPUT (16384UL)
+#define LK_FEATURE_ADVANCE (32768UL)
+#define LK_FEATURE_GUARD (65536UL)
+#define LK_FEATURE_ADAPT (131072UL)
+#define LK_FEATURE_INFER (262144UL)
+#define LK_FEATURE_GRAPH (524288UL)
+#define LK_FEATURE_CONTEXT (1048576UL)
+#define LK_FEATURE_BRANCH (2097152UL)
+#define LK_FEATURE_MERGE (4194304UL)
+#define LK_FEATURE_PARTIAL_MERGE (8388608UL)
+
+#define LK_BRANCH_CAPACITY (8UL)
+#define LK_BRANCH_MAX_STEPS (4294967295UL)
+#define LK_BRANCH_MAX_US (60000000UL)
+#define LK_BRANCH_MAX_PAGES (4294967295UL)
+#define LK_BRANCH_MAX_OUTPUTS (64UL)
+#define LK_BRANCH_SUSPEND (1UL)
+#define LK_BRANCH_STATS (0UL)
+#define LK_BRANCH_LIST (1UL)
+#define LK_BRANCH_STATUS (2UL)
+#define LK_BRANCH_LIMITS (3UL)
+#define LK_BRANCH_USAGE (4UL)
+#define LK_BRANCH_HEAD (5UL)
+#define LK_BRANCH_TASK (6UL)
+#define LK_BRANCH_REG (7UL)
+#define LK_BRANCH_DIGEST (8UL)
+#define LK_BRANCH_LAST (9UL)
+#define LK_BRANCH_COMPARE (10UL)
+#define LK_BRANCH_DISK (11UL)
+#define LK_BRANCH_LINKS (12UL)
+#define LK_BRANCH_OWNER (13UL)
+#define LK_BRANCH_PAUSE (1UL)
+#define LK_BRANCH_RESUME (2UL)
+#define LK_BRANCH_START (3UL)
+#define LK_BRANCH_SET_LIMITS (4UL)
+#define LK_BRANCH_ADOPT (5UL)
+#define LK_BRANCH_DROP (6UL)
+#define LK_BRANCH_READY (1UL)
+#define LK_BRANCH_PAUSED (2UL)
+#define LK_BRANCH_LIMITED (3UL)
+#define LK_BRANCH_WAITING (4UL)
+#define LK_BRANCH_FINISHED (5UL)
+#define LK_BRANCH_FAULT (6UL)
+#define LK_BRANCH_DEADLOCK (7UL)
+#define LK_BRANCH_STEPS (1UL)
+#define LK_BRANCH_TIME (2UL)
+#define LK_BRANCH_PAGES (4UL)
+#define LK_BRANCH_OUTPUTS (8UL)
+
+#define LK_MERGE_APPLY (1UL)
+#define LK_MERGE_SERIAL (2UL)
+#define LK_MERGE_BEST (4UL)
+#define LK_MERGE_PARTIAL (16UL)
+#define LK_MERGE_LIST (256UL)
+#define LK_MERGE_READY (1UL)
+#define LK_MERGE_APPLIED (2UL)
+#define LK_MERGE_CONFLICT (3UL)
+#define LK_MERGE_EMPTY (4UL)
+#define LK_MERGE_SUMMARY (0UL)
+#define LK_MERGE_PLAN (1UL)
+#define LK_MERGE_SOURCE (2UL)
+#define LK_MERGE_PAIR (3UL)
+#define LK_MERGE_EVIDENCE (4UL)
+#define LK_MERGE_ORDER (5UL)
+#define LK_MERGE_EFFECTS (6UL)
+#define LK_MERGE_CUT (7UL)
+#define LK_MERGE_PIECE (8UL)
+#define LK_MERGE_LINK (9UL)
+#define LK_MERGE_DETAIL (10UL)
+#define LK_MERGE_PARTIAL_LIMITS (11UL)
+#define LK_MERGE_TOTAL (12UL)
+#define LK_MERGE_KEPT (1UL)
+#define LK_MERGE_DIRECT (2UL)
+#define LK_MERGE_DEPENDENT (3UL)
+#define LK_MERGE_SHARED_WORK (4UL)
+#define LK_MERGE_OMITTED (5UL)
+#define LK_MERGE_NO_PARENT (65535UL)
+#define LK_MERGE_FLOW_TASK (1UL)
+#define LK_MERGE_FLOW_MEMORY (2UL)
+#define LK_MERGE_FLOW_LOCK (3UL)
+#define LK_MERGE_FLOW_IPC (4UL)
+#define LK_MERGE_FLOW_DISK (5UL)
+#define LK_MERGE_FLOW_QUEUE (6UL)
+#define LK_MERGE_FLOW_CLOCK (7UL)
+#define LK_MERGE_FLOW_START (8UL)
+#define LK_MERGE_FLOW_RANK (9UL)
+#define LK_MERGE_FLOW_ADVANCE (10UL)
+#define LK_MERGE_MAIN (8UL)
+#define LK_MERGE_BEFORE (1UL)
+#define LK_MERGE_AFTER (2UL)
+#define LK_MERGE_STATE (1UL)
+#define LK_MERGE_LINEAGE (2UL)
+#define LK_MERGE_TASK (4UL)
+#define LK_MERGE_IPC (8UL)
+#define LK_MERGE_LOCK (16UL)
+#define LK_MERGE_WRITE_WRITE (32UL)
+#define LK_MERGE_READ_WRITE (64UL)
+#define LK_MERGE_DISK_WRITE (128UL)
+#define LK_MERGE_DISK_READ (256UL)
+#define LK_MERGE_QUEUE (512UL)
+#define LK_MERGE_OBSERVED (1024UL)
+#define LK_MERGE_CYCLE (2048UL)
+#define LK_MERGE_STALE_READ (4096UL)
+#define LK_MERGE_NO_WORK (8192UL)
+#define LK_MERGE_OVERFLOW (16384UL)
+#define LK_MERGE_DEADLOCK (32768UL)
+#define LK_MERGE_OUTPUT_ORDER (65536UL)
+#define LK_MERGE_RANK (131072UL)
+#define LK_MERGE_HISTORY (262144UL)
+#define LK_MERGE_DOWNSTREAM (524288UL)
+
+#define LK_GRAPH_LAST (0UL)
+#define LK_GRAPH_NODE (1UL)
+#define LK_GRAPH_EDGE (2UL)
+#define LK_GRAPH_TRIAL (3UL)
+#define LK_GRAPH_DETAIL (4UL)
+#define LK_GRAPH_ENTRY (5UL)
+#define LK_GRAPH_MAX_CUTS (8UL)
+#define LK_GRAPH_MAX_TRIES (17UL)
+#define LK_GRAPH_MAX_STEPS (60UL)
+#define LK_GRAPH_DIRECT (3UL)
+#define LK_GRAPH_EXPERIMENT (4UL)
+#define LK_GRAPH_CONTROL (5UL)
+#define LK_GRAPH_CONFIRM (6UL)
+#define LK_GRAPH_PLAIN (7UL)
+#define LK_GRAPH_EMPTY (0UL)
+#define LK_GRAPH_APPLIED (1UL)
+#define LK_GRAPH_RETIRED (2UL)
+#define LK_GRAPH_AMBIGUOUS (3UL)
+#define LK_GRAPH_INCONCLUSIVE (4UL)
+#define LK_GRAPH_LIMIT (5UL)
+#define LK_GRAPH_REJECTED (6UL)
+#define LK_GRAPH_CLASSIFIED (7UL)
+
+#define LK_CONDITION_STATS (0UL)
+#define LK_CONDITION_READ (1UL)
+#define LK_CONDITION_PUT (2UL)
+#define LK_CONDITION_FORGET (3UL)
+#define LK_CONDITION_CLEAR (4UL)
+#define LK_CONDITION_LAST (5UL)
+#define LK_CONDITION_MATCH (6UL)
+#define LK_CONDITION_FIELD (7UL)
+#define LK_CONDITION_UNKNOWN (0UL)
+#define LK_CONDITION_REQUIRED (1UL)
+#define LK_CONDITION_OPTIONAL (2UL)
+#define LK_CONDITION_DISCOVER (0UL)
+#define LK_CONDITION_HIT (1UL)
+#define LK_CONDITION_RETRY (2UL)
+#define LK_CONDITION_CAPACITY (48UL)
+#define LK_CONDITION_MAX_FIELDS (3UL)
+#define LK_CONDITION_MAX_TRIES (18UL)
+#define LK_CONDITION_MAX_STEPS (56UL)
+
+#define LK_RULE_STATS (0UL)
+#define LK_RULE_LAST (1UL)
+#define LK_RULE_READ (2UL)
+#define LK_RULE_PUT (3UL)
+#define LK_RULE_FORGET (4UL)
+#define LK_RULE_CLEAR (5UL)
+#define LK_RULE_SITES (6UL)
+#define LK_RULE_EVIDENCE (7UL)
+#define LK_RULE_ROLE (8UL)
+#define LK_RULE_MERGE (9UL)
+#define LK_RULE_CAPACITY (16UL)
+#define LK_RULE_MAX_STEPS (170UL)
+#define LK_RULE_ACCESSES (32UL)
+#define LK_RULE_NORMAL (0UL)
+#define LK_RULE_CONSTRAINED (1UL)
+#define LK_RULE_PROBE (2UL)
+#define LK_RULE_NONE (0UL)
+#define LK_RULE_LEARNED (1UL)
+#define LK_RULE_HIT (2UL)
+#define LK_RULE_REFUTED (3UL)
+#define LK_RULE_AMBIGUOUS (4UL)
+#define LK_RULE_OVERFLOW (5UL)
+#define LK_RULE_REJECTED (6UL)
+#define LK_RULE_DIVERGED (7UL)
+
+#define LK_HINT_STATS (0UL)
+#define LK_HINT_LAST (1UL)
+#define LK_HINT_READ (2UL)
+#define LK_HINT_PUT (3UL)
+#define LK_HINT_FORGET (4UL)
+#define LK_HINT_CLEAR (5UL)
+#define LK_HINT_CAPACITY (16UL)
+#define LK_HINT_MAX_STEPS (204UL)
+#define LK_HINT_SIMILAR (0x8000000000000000UL)
+
+#define LK_GUARD_CLEAN (1UL)
+#define LK_GUARD_RECOVERED (2UL)
+#define LK_GUARD_EXHAUSTED (3UL)
+#define LK_GUARD_PLANS (4UL)
+#define LK_GUARD_PREFIX (14UL)
+#define LK_GUARD_MAX_STEPS (255UL)
+#define LK_GUARD_UNTIL_EMIT (0x8000000000000000UL)
+
+#define LK_REASON_AT_MARK (1UL)
+#define LK_REASON_WAIT (2UL)
+#define LK_REASON_WAKE (4UL)
+#define LK_REASON_RPC (8UL)
+#define LK_REASON_LOCK (16UL)
+#define LK_REASON_SHARED (32UL)
+#define LK_REASON_COWRITE (64UL)
+#define LK_REASON_DISK (128UL)
+#define LK_REASON_PENDING (256UL)
+#define LK_REASON_PEER (512UL)
 
 #define LK_POLICY_FIXED (1UL)
 #define LK_POLICY_PI (2UL)
@@ -111,6 +346,15 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_EVENT_ADOPT (16UL)
 #define LK_EVENT_CANCELLED (17UL)
 #define LK_EVENT_RACE (18UL)
+#define LK_EVENT_BLK_READ (19UL)
+#define LK_EVENT_BLK_WRITE (20UL)
+#define LK_EVENT_BLK_FLUSH (21UL)
+#define LK_EVENT_CRASH (22UL)
+#define LK_EVENT_RECOVER (23UL)
+#define LK_EVENT_BRANCH_CREATE (24UL)
+#define LK_EVENT_BRANCH_ADOPT (25UL)
+#define LK_EVENT_QUOTA (26UL)
+#define LK_EVENT_BRANCH_MERGE (27UL)
 
 #define LK_STOP_EVENT (1UL)
 #define LK_STOP_STEPS (2UL)
@@ -121,6 +365,11 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_STOP_READY (7UL)
 #define LK_STOP_CANCELLED (8UL)
 #define LK_STOP_RACE (9UL)
+#define LK_STOP_MISMATCH (10UL)
+#define LK_STOP_DEADLOCK (11UL)
+#define LK_STOP_UNAVAILABLE (12UL)
+#define LK_STOP_REACHED (13UL)
+#define LK_STOP_QUOTA (14UL)
 
 #define LK_ERR_ARG (-1L)
 #define LK_ERR_VERSION (-2L)
@@ -151,6 +400,20 @@ static inline lk_reply_t lk_raw(lk_word op, lk_word p0, lk_word p1, lk_word p2,
     return (lk_reply_t){(intptr_t)a0,a1,a2,a3,a4,a5,a6};
 }
 
+
+static inline lk_reply_t lk_guard(const lk_word *plans, lk_word count, lk_word max_steps,
+                                  lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_GUARD,(lk_word)plans,count,max_steps,budget_us,watch,expected);
+}
+static inline lk_word lk_guard_plan(lk_word strategy, const lk_word *prefix, size_t n) {
+    if (strategy<LK_POLICY_FIXED || strategy>LK_POLICY_EDF || n>LK_GUARD_PREFIX) return 0;
+    lk_word plan = strategy;
+    for (size_t i=0;i<n;i++) {
+        if (prefix[i]<1 || prefix[i]>8) return 0;
+        plan |= prefix[i] << (8+4*i);
+    }
+    return plan;
+}
 static inline lk_reply_t lk_spawn(lk_entry_t entry, lk_word arg, lk_word priority,
                                   lk_word deadline, lk_word parked) {
     return lk_raw(LK_OP_SPAWN,(lk_word)entry,arg,priority,deadline,parked,0);
@@ -209,6 +472,15 @@ static inline lk_reply_t lk_reply(lk_word client, lk_word value, lk_word tag) {
 static inline lk_reply_t lk_emit(lk_word value, lk_word tag) {
     return lk_raw(LK_OP_EMIT,value,tag,0,0,0,0);
 }
+static inline lk_reply_t lk_blk_read(lk_word lba, lk_word ptr) {
+    return lk_raw(LK_OP_BLK_READ,lba,ptr,0,0,0,0);
+}
+static inline lk_reply_t lk_blk_write(lk_word lba, lk_word ptr) {
+    return lk_raw(LK_OP_BLK_WRITE,lba,ptr,0,0,0,0);
+}
+static inline lk_reply_t lk_blk_flush(void) {
+    return lk_raw(LK_OP_BLK_FLUSH,0,0,0,0,0,0);
+}
 static inline lk_reply_t lk_start(lk_word tid) {
     return lk_raw(LK_OP_START,tid,0,0,0,0,0);
 }
@@ -227,6 +499,54 @@ static inline lk_reply_t lk_run(lk_word strategy, lk_word kind, lk_word actor, l
 static inline lk_reply_t lk_pick(lk_word tid, lk_word budget_us) {
     return lk_raw(LK_OP_PICK,tid,budget_us,0,0,0,0);
 }
+static inline lk_reply_t lk_advance(lk_word tid, lk_word max_dispatches) {
+    return lk_raw(LK_OP_ADVANCE,tid,max_dispatches,0,0,0,0);
+}
+static inline lk_reply_t lk_attempt(lk_word index, lk_word part) {
+    return lk_raw(LK_OP_ATTEMPT,index,part,0,0,0,0);
+}
+static inline lk_reply_t lk_adapt(lk_word plan, lk_word scope, lk_word max_steps, lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_ADAPT,plan,scope,max_steps,budget_us,watch,expected);
+}
+static inline lk_reply_t lk_hint(lk_word action, lk_word first, lk_word second, lk_word plan) {
+    return lk_raw(LK_OP_HINT,action,first,second,plan,0,0);
+}
+static inline lk_reply_t lk_infer(lk_word plan, lk_word scope, lk_word max_steps, lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_INFER,plan,scope,max_steps,budget_us,watch,expected);
+}
+static inline lk_reply_t lk_rule(lk_word action, lk_word first, lk_word second, lk_word third, lk_word fourth, lk_word fifth) {
+    return lk_raw(LK_OP_RULE,action,first,second,third,fourth,fifth);
+}
+static inline lk_reply_t lk_graph(lk_word plan, lk_word scope, lk_word max_steps, lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_GRAPH,plan,scope,max_steps,budget_us,watch,expected);
+}
+static inline lk_reply_t lk_graph_info(lk_word action, lk_word index) {
+    return lk_raw(LK_OP_GRAPH_INFO,action,index,0,0,0,0);
+}
+static inline lk_reply_t lk_context(lk_word plan, lk_word scope, lk_word max_steps, lk_word budget_us, lk_word watch, lk_word expected) {
+    return lk_raw(LK_OP_CONTEXT,plan,scope,max_steps,budget_us,watch,expected);
+}
+static inline lk_reply_t lk_condition(lk_word action, lk_word first, lk_word second, lk_word third, lk_word fourth, lk_word fifth) {
+    return lk_raw(LK_OP_CONDITION,action,first,second,third,fourth,fifth);
+}
+static inline lk_reply_t lk_branch_create(lk_word parent, lk_word steps, lk_word budget_us, lk_word pages, lk_word outputs, lk_word flags) {
+    return lk_raw(LK_OP_BRANCH_CREATE,parent,steps,budget_us,pages,outputs,flags);
+}
+static inline lk_reply_t lk_branch_run(lk_word id, lk_word strategy, lk_word kind, lk_word actor, lk_word object, lk_word max_steps) {
+    return lk_raw(LK_OP_BRANCH_RUN,id,strategy,kind,actor,object,max_steps);
+}
+static inline lk_reply_t lk_branch_info(lk_word id, lk_word part, lk_word index, lk_word detail) {
+    return lk_raw(LK_OP_BRANCH_INFO,id,part,index,detail,0,0);
+}
+static inline lk_reply_t lk_branch_ctl(lk_word id, lk_word action, lk_word first, lk_word second, lk_word third, lk_word fourth) {
+    return lk_raw(LK_OP_BRANCH_CTL,id,action,first,second,third,fourth);
+}
+static inline lk_reply_t lk_branch_merge(lk_word first, lk_word second, lk_word flags) {
+    return lk_raw(LK_OP_BRANCH_MERGE,first,second,flags,0,0,0);
+}
+static inline lk_reply_t lk_merge_info(lk_word part, lk_word index, lk_word other) {
+    return lk_raw(LK_OP_MERGE_INFO,part,index,other,0,0,0);
+}
 static inline lk_reply_t lk_follow(lk_word waiter, lk_word max_steps, lk_word budget_us) {
     return lk_raw(LK_OP_FOLLOW,waiter,max_steps,budget_us,0,0,0);
 }
@@ -241,6 +561,9 @@ static inline lk_reply_t lk_ready(void) {
 }
 static inline lk_reply_t lk_image_info(lk_word image) {
     return lk_raw(LK_OP_IMAGE_INFO,image,0,0,0,0,0);
+}
+static inline lk_reply_t lk_input(lk_word offset) {
+    return lk_raw(LK_OP_INPUT,offset,0,0,0,0,0);
 }
 static inline lk_reply_t lk_plan(lk_word strategy) {
     return lk_raw(LK_OP_PLAN,strategy,0,0,0,0,0);
@@ -260,6 +583,9 @@ static inline lk_reply_t lk_discard(lk_word mark) {
 static inline lk_reply_t lk_memory(void) {
     return lk_raw(LK_OP_MEMORY,0,0,0,0,0,0);
 }
+static inline lk_reply_t lk_snap_stats(lk_word part) {
+    return lk_raw(LK_OP_SNAP_STATS,part,0,0,0,0,0);
+}
 static inline lk_reply_t lk_page(lk_word tid, lk_word address) {
     return lk_raw(LK_OP_PAGE,tid,address,0,0,0,0);
 }
@@ -272,8 +598,14 @@ static inline lk_reply_t lk_take(void) {
 static inline lk_reply_t lk_affected(lk_word mark, lk_word mask) {
     return lk_raw(LK_OP_AFFECTED,mark,mask,0,0,0,0);
 }
+static inline lk_reply_t lk_cause(lk_word mark, lk_word from, lk_word to) {
+    return lk_raw(LK_OP_CAUSE,mark,from,to,0,0,0);
+}
 static inline lk_reply_t lk_digest(lk_word mode) {
     return lk_raw(LK_OP_DIGEST,mode,0,0,0,0,0);
+}
+static inline lk_reply_t lk_disk(lk_word action, lk_word arg) {
+    return lk_raw(LK_OP_DISK,action,arg,0,0,0,0);
 }
 static inline lk_reply_t lk_race(lk_word policies, lk_word kind, lk_word actor, lk_word object, lk_word max_steps, lk_word budget_us) {
     return lk_raw(LK_OP_RACE,policies,kind,actor,object,max_steps,budget_us);
@@ -286,6 +618,31 @@ static inline lk_reply_t lk_adopt(lk_word hart) {
 }
 static inline lk_reply_t lk_lane_trace(lk_word hart, lk_word sequence, lk_word part) {
     return lk_raw(LK_OP_LANE_TRACE,hart,sequence,part,0,0,0);
+}
+static inline intptr_t lk_read_input(lk_word offset, void *dest, size_t len) {
+    uint8_t *buf = (uint8_t *)dest;
+    size_t done = 0;
+    for (;;) {
+        lk_reply_t r = lk_input(offset);
+        if (r.code) return r.code;
+        lk_word w[4] = {r.c,r.d,r.e,r.f};
+        size_t n = r.b < len-done ? r.b : len-done;
+        for (size_t i=0; i<n; i++) buf[done+i]=(uint8_t)(w[i/8]>>((i%8)*8));
+        done += n;
+        offset += n;
+        if (done == len || !n || offset >= r.a) return (intptr_t)done;
+    }
+}
+static inline lk_reply_t lk_merge_set(const lk_word *ids, lk_word count, lk_word flags) {
+    return lk_branch_merge((lk_word)ids,count,flags|LK_MERGE_LIST);
+}
+static inline lk_reply_t lk_first_conflict(lk_word last, lk_word count) {
+    if (!count || count > last) return (lk_reply_t){.code=LK_ERR_ARG};
+    for (lk_word i=count;i;i--) {
+        lk_reply_t hit=lk_trace(last-i+1,5);
+        if (hit.code || hit.a) return hit;
+    }
+    return (lk_reply_t){0};
 }
 static inline lk_reply_t lk_step(lk_word strategy) {
     return lk_run(strategy,LK_EVENT_NONE,0,LK_ANY,1,0);
