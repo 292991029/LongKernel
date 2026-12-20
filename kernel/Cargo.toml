@@ -1,0 +1,23 @@
+[package]
+name = "longkernel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+abi = { path = "../abi" }
+
+[lib]
+test = false
+bench = false
+
+[[bin]]
+name = "longkernel"
+test = false
+bench = false
+
+[[bin]]
+name = "longcore"
+path = "src/core.rs"
+test = false
+bench = false

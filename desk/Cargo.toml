@@ -1,0 +1,19 @@
+[package]
+name = "desk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "desk"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+
+[[bin]]
+name = "pulse"
+path = "src/pulse.rs"
+test = false
+bench = false

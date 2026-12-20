@@ -1,0 +1,120 @@
+# 龙核 LongKernel
+
+**当前 Native 内核和 SDK 均为 1.2.0，外部接口为 ABI 1.2。** 直接读 [内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
+
+```powershell
+python kernel.py run one --prebuilt
+python kernel.py run hunt --harts 4 --prebuilt
+python kernel.py run checker --module racer-c --harts 4 --prebuilt
+python kernel.py run shared --prebuilt
+python kernel.py run cancel --harts 4 --prebuilt
+python kernel.py run race --harts 4 --prebuilt
+python kernel.py run bridge --module foreign-c --module foreign --harts 4 --prebuilt
+```
+
+## 保留的 0.1 实验环境
+
+一套能在时间片边界存档、回退、换策略的 RISC-V 实验内核，外加两个用户程序和一个中文观察台。
+
+**在这台 Windows 电脑上，直接双击 [启动龙核.cmd](启动龙核.cmd)。** 它会离线构建，启动一台 128 MiB、单核、无盘、无网卡的 QEMU 虚拟机。退出窗口就会关闭本次虚拟机。**内存文件、手动存档和进程状态都会随关机消失。** “导出记录”只保存实验数据，不保存虚拟机。
+
+![用 11 次分支实验寻找最晚切换点](build/ui/rescue.png)
+
+## 先玩三分钟
+
+1. **01 优先级反转**。点击“找最晚切换点”。A 等着 C 放锁，B 却一直在算。拖动滑块到第 5 片，再挪到第 6 片，看右边 A 的完成时间何时越过 10 毫秒。扫描会另开一台临时虚拟机，原有存档不动。
+2. **06 单步与回退**。保持默认 3 片，依次点“前进”“存档”“跑完”“回退”，将策略改为“优先级继承”，再点“跑完”。两行开头都是 `BBB`，A 分别在第 14 和第 7 片结束。指向任意一个格子能看当时哪些任务就绪。
+3. **07 内存工作台**。把“龙龙”写入 `memo` 并存档，改成“龙核”并再次写入。点“触发写入缺页”，文件服务恢复后应读到“龙核”。再点“回退并读取”，两个用户进程一起恢复到“龙龙”那一刻。
+4. **08 调度器失效**。点最后一行，在第 7 片找到紫色 D。它是陷入忙循环的用户态调度器，内核靠定时器收回 CPU。上一行对应缺页，内核接管得更早。
+
+画面里的“音频”“后台”“采集”是按时间片消耗 CPU 的实验负载。所有格子来自客体串口，音频和图形设备没有接入。默认时间为 QEMU 虚拟时间，不能用它估算真机性能。
+
+## 内核、系统、观察工具各在哪
+
+| 想看什么 | 怎么运行 | 这次实际启动的东西 |
+|---|---|---|
+| 在窗口里玩 | [启动龙核.cmd](启动龙核.cmd) | Windows 上的 PySide6 控制台，加上虚拟机里的实验内核和 LongDesk |
+| 去掉图形界面 | [串口终端.cmd](串口终端.cmd) | `LongKernel`，带调试命令和实验编排，提示符 `lk>` |
+| 去掉实验台 | [精简内核.cmd](精简内核.cmd) | `LongCore` 直接执行独立的 `LongDesk.bin`，提示符 `desk>` |
+| 同一个精简内核，换一个上层程序 | `python lab.py pulse` | `LongCore` 载入 `Pulse.bin`，数 5 个时钟节拍并关机 |
+
+两份内核共享 [启动汇编](kernel/src/start.S)、[页表](kernel/src/memory.rs)、[调度](kernel/src/task.rs)和[进程通信与恢复](kernel/src/desk.rs)。精简版的 [入口](kernel/src/core.rs) 没有实验菜单。解析 `put`、管理文件的是 [LongDesk](desk/src/files.rs)。[Pulse](desk/src/pulse.rs) 只用时钟页、串口输出和关机调用。对照看 [同一份精简内核的两段原始启动记录](build/sweep/core.txt)。
+
+想读原理可以先看 [内核和系统到底差在哪](docs/内核设计.md)，实测数据见 [实验记录](docs/实验记录.md)。
+
+## 串口玩法
+
+在 `lk>` 下输入 `help` 列出命令。数字省略时会用默认值，超出范围会被夹到允许区间。
+
+| 命令 | 做什么 |
+|---|---|
+| `compare 10 2 10` | 同一持锁状态分四条路径。参数是 B 计算片数、C 持锁片数、A 期限毫秒数 |
+| `run pi 10 2 10` | 单跑一种策略。可选 `fixed`、`pi`、`rr`、`edf` |
+| `chain 8 3 10` | A 等 C，C 等 D，观察优先级如何沿等待链传递 |
+| `mix 3 1` | 画面每周期 3 片，运行 1 轮。每轮统计前 40 片内到期的作业 |
+| `jobs 2 5 3 8 2 10` | 自定义 A、B、C 每次预算和周期。预算 1 到 10 片，周期 4 到 40 片 |
+| `pilot 6 3` | 对照固定优先级、用户态调度、调度器缺页、调度器卡死 |
+| `service 2 7` | 三次请求，从 7 开始，在第 2 个请求制造缺页。首参数为 0 时不触发 |
+| `duel 5` | 两个不主动让出 CPU 的用户任务各跑 5 片 |
+| `watch 10 2 10` | 初始化持锁现场并暂停。`step 3`、`mark`、`go`、`back`、`go pi` 可重现分支 |
+| `regs B`、`trace`、`mem` | 查寄存器、当前记录、页池用量 |
+| `replay rr` | 从最近一次**自动**起点换策略重跑。`back` 回到手动 `mark`，两者互不覆盖 |
+| `u help` | 将后面的命令交给 LongDesk。`ureset` 只清空工作台 |
+| `clear`、`halt` | 前者释放实验和工作台，后者关机 |
+
+精简版 `desk>` 中直接输入 `help`、`put memo 你好`、`cat memo`、`ls`、`rm memo`、`save`、`load`、`crash`、`info`、`fib 93` 或 `halt`。实验版 `lk>` 下访问这些用户功能要加 `u ` 前缀，关机直接用 `halt`。文件服务提供 8 个槽位，名称最多 20 个 UTF-8 字节，不含空格。实验版一条 `u put` 的文件名与内容合计最多 184 字节。
+
+## 开发与复现
+
+所有命令都在项目根目录运行。本机已有所需环境。程序默认使用项目里的 `.tools`，不会改系统 PATH，也不会安装启动项。
+
+```powershell
+python lab.py build
+python lab.py run "compare 10 2 10" "halt"
+python lab.py core "put memo 你好" "crash" "cat memo" "halt"
+python lab.py explore
+python lab.py inspect
+python lab.py test
+python lab.py test --clock wall
+python lab.py sweep
+python lab.py ui --offscreen-test
+python lab.py lint
+python lab.py pack
+```
+
+- 日常用 `python lab.py smoke` 快速启动。加 `--no-build` 可复用上次编译结果。
+- `explore` 生成 [11 个切换点的 CSV](build/rescue/results.csv)。`inspect` 在 QEMU 外侧记录指令翻译和中断，见 [观察摘要](build/observed/result.json)。
+- `test`、`sweep` 和 `ui --offscreen-test` 由 Windows 端检验串口与界面。`lint` 运行 Rust Clippy。`pack` 会生成并实际启动去掉调试符号的镜像，再写出 `dist/LongKernel-0.1.0.zip`。
+- 已导出的时间线放在 `build/captures`。`build/sweep`、`build/ui` 等目录是可重新生成的测试输出。
+
+### 换一台 Windows x64 机器
+
+压缩包带源码和预编译镜像。需要 Python 3.12 或 3.13、curl.exe、7-Zip。这里用过 Python 3.13.8、Rust 1.100.1、QEMU 11.2.0 Windows 构建、PySide6 6.8.2.1 和 pywin32 311。Windows 工具和客体代码相互独立。
+
+```powershell
+python tools/setup.py --qemu-only
+python lab.py --prebuilt smoke
+python lab.py --prebuilt core
+```
+
+要从源码构建，执行 `python tools/setup.py` 再执行 `python lab.py build`。安装脚本仅在本目录展开 [Rust 发行组件](https://static.rust-lang.org/dist/2026-11-27/channel-rust-stable.toml) 和 [QEMU 的 Windows 构建](https://qemu.weilnetz.de/w64/)。已有 `.tools/cache` 时可加 `--offline`，7-Zip 不在常见位置时可加 `--seven-zip "完整路径\7z.exe"`。Rust 工作区只依赖本地 `abi`，编译时使用 Cargo 离线模式。
+
+串口不需要 Qt。若要在新机器使用中文界面，可在项目目录创建虚拟环境。pywin32 用于控制台被强制关闭时自动回收本次 QEMU 子进程。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install PySide6-Essentials==6.8.2.1 pywin32==311
+.\.venv\Scripts\python.exe lab.py --prebuilt ui
+```
+
+### 直接用 QEMU 启动
+
+有支持 Sstc 的 `qemu-system-riscv64` 时，可从项目根目录启动。这里用 `-serial stdio` 适合手敲命令，Windows 批量命令优先用随附的命名管道终端。
+
+```text
+qemu-system-riscv64 -machine virt -cpu rv64,sstc=true -accel tcg,thread=single -smp 1 -m 128M -bios none -kernel dist/LongCore-rv64.elf -initrd dist/LongDesk.bin -nodefaults -no-reboot -display none -monitor none -nic none -serial stdio -icount shift=3,sleep=on
+```
+
+把 `LongDesk.bin` 换成 `Pulse.bin` 可以看到另一种启动方式。替换为 `LongKernel-rv64.elf` 时可用 `LongDesk.bin` 或省略 `-initrd`，后者还能做抢占与锁实验。精简版需要外部初始程序。
+
+本项目只在 QEMU 的 RISC-V `virt` 单核配置上运行过。没有多核支持、磁盘文件系统、网络协议栈、Linux 应用兼容层或客体图形桌面。保留了实验所需的页表、异常处理和资源计数，未加入登录、权限管理或内核内的校验和模块。

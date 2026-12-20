@@ -1,0 +1,10 @@
+/.tools/
+/.ruff_cache/
+/target/
+/build/
+/dist/
+/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
