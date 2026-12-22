@@ -69,6 +69,23 @@ struct Block {
     words: [Word; WORDS],
 }
 
+impl Block {
+    fn matches_except(&self, other: &Self, off: usize) -> bool {
+        let mut live = self.live & !(1 << off);
+        if live != other.live & !(1 << off) {
+            return false;
+        }
+        while live != 0 {
+            let i = live.trailing_zeros() as usize;
+            if self.words[i] != other.words[i] {
+                return false;
+            }
+            live &= live - 1;
+        }
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct History {
     frames: [MetaPage; BLOCKS],
@@ -219,8 +236,18 @@ impl History {
         if &next == self.get(index) {
             return;
         }
-        if next == Word::EMPTY {
-            let (b, off) = (index / WORDS, index % WORDS);
+        let (b, off) = (index / WORDS, index % WORDS);
+        // Rewinding the last changed word can make an entire history page
+        // identical again. Share the existing frame before requesting COW.
+        if &next == before
+            && self.frames[b].present()
+            && source.frames[b].present()
+            && self.block(b).matches_except(source.block(b), off)
+        {
+            pool.retain_meta(Backing::History, source.frames[b]);
+            pool.release_meta(Backing::History, self.frames[b]);
+            self.frames[b] = source.frames[b];
+        } else if next == Word::EMPTY {
             if self.block(b).live == 1 << off {
                 pool.release_meta(Backing::History, self.frames[b]);
                 self.frames[b] = MetaPage::EMPTY;

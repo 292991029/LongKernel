@@ -1,5 +1,7 @@
 //! Named, stopped execution groups. Only hart zero owns the table. There is
 //! exactly one controller, and it cannot run while a branch is dispatched.
+mod archive;
+mod derive;
 mod images;
 mod journal;
 mod merge;
@@ -179,6 +181,8 @@ pub struct Table {
     journal: Option<&'static mut Journal>,
     report: Option<&'static mut merge::Report>,
     slices: Option<&'static mut merge::Slices>,
+    derive: Option<&'static mut derive::Engine>,
+    archive: Option<&'static mut archive::Archive>,
     pub meter: Meter,
 }
 impl Table {
@@ -190,6 +194,8 @@ impl Table {
         journal: None,
         report: None,
         slices: None,
+        derive: None,
+        archive: None,
         meter: Meter::OFF,
     };
     pub unsafe fn init_controller(&mut self) {
@@ -197,10 +203,14 @@ impl Table {
         static mut JOURNAL: Journal = Journal::EMPTY;
         static mut REPORT: merge::Report = merge::Report::EMPTY;
         static mut SLICES: merge::Slices = merge::Slices::EMPTY;
+        static mut DERIVE: derive::Engine = derive::Engine::EMPTY;
+        static mut ARCHIVE: archive::Archive = archive::Archive::EMPTY;
         self.slots = Some(&mut *core::ptr::addr_of_mut!(SLOTS));
         self.journal = Some(&mut *core::ptr::addr_of_mut!(JOURNAL));
         self.report = Some(&mut *core::ptr::addr_of_mut!(REPORT));
         self.slices = Some(&mut *core::ptr::addr_of_mut!(SLICES));
+        self.derive = Some(&mut *core::ptr::addr_of_mut!(DERIVE));
+        self.archive = Some(&mut *core::ptr::addr_of_mut!(ARCHIVE));
     }
     fn slots(&self) -> &[Branch] {
         self.slots.as_deref().unwrap()
@@ -217,12 +227,20 @@ impl Table {
             .position(|s| s.id == id)
             .ok_or(err::STALE)
     }
-    pub fn clear(&mut self, pool: &mut Pool) {
+    fn release_branches(&mut self, pool: &mut Pool) {
         for slot in self.slots_mut().iter_mut().filter(|s| s.id != 0) {
             slot.release(pool);
         }
         self.len = 0;
+    }
+    pub fn clear(&mut self, pool: &mut Pool) {
+        self.release_branches(pool);
+        self.archive.as_deref_mut().unwrap().clear();
         self.book().rewrite(0, !0, 0);
+    }
+    pub fn committed(&mut self, pool: &mut Pool, published: usize) {
+        self.release_branches(pool);
+        self.book().commit(published);
     }
 }
 
@@ -247,7 +265,11 @@ impl Core {
         let Some(index) = tab.slots().iter().position(|s| s.id == 0) else {
             return Reply::error(err::FULL);
         };
-        let Some(id) = tab.last.checked_add(1) else {
+        let Some(id) = tab
+            .last
+            .checked_add(1)
+            .filter(|&id| id < lk::history::ID_BIT)
+        else {
             return Reply::error(err::FULL);
         };
         let (group, history, serial) = if let Some(i) = source {

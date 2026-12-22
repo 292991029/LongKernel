@@ -1,6 +1,10 @@
-# LongKernel SDK 1.13.0 · 执行分支
+# LongKernel SDK 1.15.0 · 执行分支
 
-分支是一份由内核长期保存、可以单独推进的工作组。使用前检查 `INFO(1).c & feature::BRANCH`，位值为 2097152。本页的四个调用只向控制程序开放。合并多个分支时，另见[因果合并](MERGE.md)和[部分合并](PARTIAL.md)。Rust 使用 [lk](src/lib.rs) 和 `lk::branch`，C 使用 [longkernel.h](include/longkernel.h) 和 `LK_BRANCH_*`。返回值沿用 [ABI 1.13](README.md) 的 `code` 与 `a..f`。
+分支销毁前可以用 [HISTORY_CREATE](HISTORY.md) 保留其中的执行证据。
+
+分支是一份由内核长期保存、可以单独推进的工作组。使用前检查 `INFO(1).c & feature::BRANCH`，位值为 2097152。本页的四个调用只向控制程序开放。合并多个分支时，另见[因果合并](MERGE.md)和[部分合并](PARTIAL.md)。Rust 使用 [lk](src/lib.rs) 和 `lk::branch`，C 使用 [longkernel.h](include/longkernel.h) 和 `LK_BRANCH_*`。返回值沿用 [ABI 1.15](README.md) 的 `code` 与 `a..f`。
+
+需要在新输入上继续利用已有计算时，用[增量执行](DERIVE.md)请求一个结果分支。这个分支占用同一张分支表，可以正常查看、续跑、丢弃或采纳。
 
 ## 从同一把锁开始
 

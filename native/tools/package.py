@@ -68,9 +68,9 @@ def pack():
     full = {f.relative_to(k.ROOT).as_posix(): f for f in files}
     full["README.md"] = (
         f"# 龙核 LongKernel Native {VERSION}\n\n"
-        "先看 [内核与复现实验](native/README.md)、[部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[按条件选图](native/sdk/CONTEXT.md)、[动态依赖图](native/sdk/GRAPH.md)、[读写约束](native/sdk/INFER.md)、[跨启动调度经验](native/sdk/ADAPT.md)、[自动回滚与采纳](native/sdk/GUARD.md)、[外部接口](native/sdk/README.md) 和 [重放协议](native/sdk/REPLAY.md)。\n\n"
+        "先看 [执行历史对象](native/sdk/HISTORY.md)、[按目标提取与增量重执行](native/sdk/DERIVE.md)、[内核与复现实验](native/README.md)、[部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[按条件选图](native/sdk/CONTEXT.md)、[动态依赖图](native/sdk/GRAPH.md)、[读写约束](native/sdk/INFER.md)、[跨启动调度经验](native/sdk/ADAPT.md)、[自动回滚与采纳](native/sdk/GUARD.md)、[外部接口](native/sdk/README.md) 和 [重放协议](native/sdk/REPLAY.md)。\n\n"
         "Windows x64 首次使用可运行 `python tools/setup.py --qemu-only`，然后运行 "
-        "`python kernel.py run slice --prebuilt --harts 4`。[部分合并测试记录](dist/native/checks/slices.md)、[合并测试记录](dist/native/checks/merges.md)和[分支测试记录](dist/native/checks/branches.md)包含两种计时模式下的单核到四核实验。源码构建请运行 `python tools/setup.py --with-c`。\n"
+        "`python kernel.py run archive --prebuilt --harts 4`。[历史对象测试记录](dist/native/checks/histories.md)、[推导测试记录](dist/native/checks/derivations.md)、[部分合并测试记录](dist/native/checks/slices.md)、[合并测试记录](dist/native/checks/merges.md)和[分支测试记录](dist/native/checks/branches.md)包含两种计时模式下的单核到四核实验。源码构建请运行 `python tools/setup.py --with-c`。\n"
     )
     archive(FULL, "LongKernel-native", full)
     api = {f.relative_to(k.SDK).as_posix(): f for f in sources(k.SDK)}

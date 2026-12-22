@@ -22,20 +22,14 @@ impl Core {
             policy::FOLLOW | policy::ONCE => policy::PI,
             p => p,
         };
-        let rr_contested = pick == policy::RR
-            && (1..=self.group.count)
-                .filter(|&id| {
-                    let t = &self.group.tasks[id];
-                    t.state == state::BLOCKED && t.object == k
-                })
-                .count()
-                >= 2;
+        // The dispatcher has already advanced RR past this actor. Earlier
+        // dispatches cannot change that cursor. The lock tracks changes to
+        // the waiter set, including waiters added by another branch.
+        debug_assert!(pick != policy::RR || self.group.cursor == r.actor % crate::N + 1);
         if let Some(d) = self.branches.record() {
             d.locks |= 1 << k;
             if matches!(pick, policy::PI | policy::EDF) {
                 d.handoff(&self.group, k);
-            } else if rr_contested {
-                d.observed = true;
             }
         }
         let ranks = self.group.ranks(pick);
@@ -82,6 +76,7 @@ impl Core {
         let obj = t.frame.x[10];
         let word = t.frame.x[11];
         let tag = t.frame.x[12];
+        self.branches.call_args([obj, word, tag]);
         t.frame.pc += 4;
         r.event = event::OTHER;
         r.object = op;
@@ -200,12 +195,13 @@ impl Core {
                 if !self.group.valid(obj) {
                     return Reply::error(err::ARG);
                 }
+                // A failed reply also observes the destination's state.
+                if let Some(d) = self.branches.record() {
+                    d.call(op, obj, tid, self.group.count);
+                }
                 let dest = &self.group.tasks[obj];
                 if dest.state != state::REPLY || dest.object != tid {
                     return Reply::error(err::STATE);
-                }
-                if let Some(d) = self.branches.record() {
-                    d.call(op, obj, tid, self.group.count);
                 }
                 self.group.sync_edge(tid, obj);
                 self.wake(obj, Reply::data(tid, word, tag, 0, 0, 0), r, reason::RPC);
@@ -284,7 +280,18 @@ impl Core {
                             r.object = obj;
                             Reply::one(n)
                         }
-                        Err(e) => Reply::error(e),
+                        Err(e) => {
+                            // FULL observes queue occupancy, without writing a
+                            // sector or extending the batch. An invalid request
+                            // above has not observed the queue at all.
+                            if e == err::FULL {
+                                if let Some(d) = self.branches.record() {
+                                    d.queue_full = true;
+                                }
+                                self.versions.disk_access(tid, false, 0);
+                            }
+                            Reply::error(e)
+                        }
                     }
                 }
             }

@@ -150,11 +150,22 @@ impl Pair {
         }
         // A queue is visible through the return value of every WRITE and
         // FLUSH. Independent closed batches from an empty queue can join.
-        if whole
-            && left.queue_seq != 0
-            && right.queue_seq != 0
-            && (open_queue || left.inherited_queue || right.inherited_queue)
-        {
+        // A read-only FULL observation can share an inherited full queue
+        // with other observers. It cannot follow a divergent flush that
+        // made space. A completed main-line observation precedes new work.
+        let conflict = match (left.queue_seq != 0, right.queue_seq != 0) {
+            (true, true) => open_queue || left.inherited_queue || right.inherited_queue,
+            (false, true) => {
+                left.queue_full && b.group.disk.pending_len as usize != crate::disk::MAX_PENDING
+            }
+            (true, false) => {
+                !against_main
+                    && right.queue_full
+                    && a.group.disk.pending_len as usize != crate::disk::MAX_PENDING
+            }
+            (false, false) => false,
+        };
+        if whole && conflict {
             out.reasons |= m::QUEUE;
         }
         // A whole-side projection is not evidence about every one of

@@ -87,6 +87,29 @@ fn lr_sc_d(ptr: *mut u64, val: u64) -> u64 {
     status
 }
 
+// A byte store at +3 overlaps the four-byte reservation. A store at +4
+// shares the same history word but leaves that reservation untouched.
+fn reservation_boundary(offset: usize) -> (usize, usize) {
+    let status: usize;
+    let second: usize;
+    unsafe {
+        core::arch::asm!(
+            "lr.w.aqrl zero, ({base})",
+            "sb {byte}, 0({target})",
+            "sc.w.aqrl {status}, {value}, ({base})",
+            "sc.w {second}, zero, ({base})",
+            base = in(reg) W8,
+            target = in(reg) W8 as usize + offset,
+            byte = in(reg) 0x7busize,
+            value = in(reg) 0x2468_ace0usize,
+            status = out(reg) status,
+            second = out(reg) second,
+            options(nostack),
+        );
+    }
+    (status, second)
+}
+
 extern "C" fn worker(role: usize, _: usize) -> ! {
     match role {
         // Test 1: adjacent words on page 0 without locks (0 false sharing)
@@ -276,6 +299,25 @@ extern "C" fn worker(role: usize, _: usize) -> ! {
             k::unlock(1).result().unwrap();
             k::exit(v as usize);
         },
+        24 => unsafe {
+            // A timer between LR and SC may also clear the reservation.
+            let mut succeeded = false;
+            for _ in 0..16 {
+                let (first, second) = reservation_boundary(4);
+                assert_ne!(second, 0);
+                if first == 0 {
+                    succeeded = true;
+                    break;
+                }
+            }
+            assert!(succeeded);
+            assert_eq!(read_volatile(W8), 0x007b_2468_ace0);
+            let (first, second) = reservation_boundary(3);
+            assert_ne!(first, 0);
+            assert_ne!(second, 0);
+            assert_eq!(read_volatile(W8), 0x007b_7b68_ace0);
+            k::exit(24)
+        },
         _ => k::exit(255),
     }
 }
@@ -405,6 +447,10 @@ pub extern "C" fn _start(_: usize, _: usize, harts: usize) -> ! {
     spawn(22, 1, false);
     assert_eq!(run_race().a, stop::FINISHED);
     assert_eq!(k::task(1).c, 0x55aa);
+    k::reset().result().unwrap();
+    spawn(24, 1, false);
+    assert_eq!(run_race().a, stop::FINISHED);
+    assert_eq!(k::task(1).c, 24);
     k::reset().result().unwrap();
 
     // 7. 4-hart parallel RACE | FIRST | BUG on word offset W1

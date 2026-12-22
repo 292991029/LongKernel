@@ -194,8 +194,8 @@ impl Trace {
     };
     pub unsafe fn init(&mut self, hart: usize) {
         static mut MAIN_RING: [Record; CAP] = [Record::EMPTY; CAP];
-        static mut WORKER_RINGS: [[Record; crate::parallel::TRIAL_STEPS + 1]; crate::HARTS - 1] =
-            [[Record::EMPTY; crate::parallel::TRIAL_STEPS + 1]; crate::HARTS - 1];
+        static mut WORKER_RINGS: [[Record; crate::parallel::TRIAL_STEPS]; crate::HARTS - 1] =
+            [[Record::EMPTY; crate::parallel::TRIAL_STEPS]; crate::HARTS - 1];
         self.ring = Some(if hart == 0 {
             &mut *core::ptr::addr_of_mut!(MAIN_RING)
         } else {
@@ -203,38 +203,48 @@ impl Trace {
         });
     }
     pub fn first(&self) -> usize {
-        (self.sequence + 1).saturating_sub(CAP).max(1)
+        self.sequence
+            .saturating_sub(self.ring.as_deref().unwrap().len())
+            + 1
     }
     pub fn add(&mut self, mut record: Record) -> usize {
         self.sequence += 1;
         record.seq = self.sequence;
         let ring = self.ring.as_deref_mut().unwrap();
         let cap = ring.len();
-        ring[record.seq % cap] = record;
+        ring[(record.seq - 1) % cap] = record;
         self.sequence
     }
-    pub fn read(&self, seq: usize, part: usize) -> Reply {
+    fn record(&self, seq: usize) -> Result<&Record, isize> {
         if seq == 0 || seq > self.sequence {
-            return Reply::error(err::NOENT);
+            return Err(err::NOENT);
         }
         let ring = self.ring.as_deref().unwrap();
-        let r = &ring[seq % ring.len()];
+        let r = &ring[(seq - 1) % ring.len()];
         if r.seq != seq {
-            return Reply::error(err::STALE);
+            return Err(err::STALE);
         }
-        r.part(part)
+        Ok(r)
+    }
+    pub fn read(&self, seq: usize, part: usize) -> Reply {
+        self.record(seq).map_or_else(Reply::error, |r| r.part(part))
     }
     pub fn owner(&self, seq: usize) -> Reply {
-        let r = self.read(seq, 0);
-        if r.code != 0 {
-            return r;
-        }
-        let ring = self.ring.as_deref().unwrap();
-        Reply::one(ring[seq % ring.len()].branch)
+        self.record(seq)
+            .map_or_else(Reply::error, |r| Reply::one(r.branch))
     }
-    pub fn copy_prefix(&self, to: &mut [Record]) {
-        // A parallel trial is always shorter than one full ring.
-        let ring = self.ring.as_deref().unwrap();
-        to.copy_from_slice(&ring[1..1 + to.len()]);
+    pub fn begin_trial(&mut self, previous: &mut Self) {
+        // The first trial uses the ring assigned at boot. Thereafter the
+        // completed exchange holds the only reference until PREPARE.
+        debug_assert_ne!(self.ring.is_some(), previous.ring.is_some());
+        if self.ring.is_none() {
+            core::mem::swap(self, previous);
+        }
+        self.sequence = 0;
+    }
+    pub fn trial_records(&self) -> &[Record] {
+        // Only the controller ring can wrap. Worker capacity equals the
+        // per-trial dispatch limit, including the final partial dispatch.
+        &self.ring.as_deref().unwrap()[..self.sequence]
     }
 }

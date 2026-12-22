@@ -1,8 +1,8 @@
-# LongKernel SDK 1.13.0 · 自动回滚和采纳
+# LongKernel SDK 1.15.0 · 自动回滚和采纳
 
 `GUARD` 让控制程序划出一段可以重试的执行过程。内核在入口保存任务组，执行首选计划。遇到异常、竞态、互相等待或调用方指定的结果不符时，它从同一入口试其他顺序。合格的路径直接成为当前任务组。控制程序只调用一次 `GUARD`，中途无需自己恢复、选择或采纳分支。
 
-使用前检查 `INFO(1).c & feature::GUARD`。Rust 接口见 [lk](src/lib.rs)，C 接口见 [longkernel.h](include/longkernel.h)。C、Rust 和自行发起 `ecall` 的客户端共用 [ABI 1.13](README.md)。
+使用前检查 `INFO(1).c & feature::GUARD`。Rust 接口见 [lk](src/lib.rs)，C 接口见 [longkernel.h](include/longkernel.h)。C、Rust 和自行发起 `ecall` 的客户端共用 [ABI 1.15](README.md)。
 
 希望下次直接试上次绕开故障的顺序，可以改用 [ADAPT 和 HINT](ADAPT.md)。`GUARD` 始终先跑调用者给出的首选计划。
 

@@ -4,7 +4,10 @@
 use super::super::{Report, Step};
 use super::{Cut, Draft, Slices};
 use crate::{
-    branches::journal::{Journal, MAIN},
+    branches::{
+        images::Effect,
+        journal::{Journal, MAIN},
+    },
     disk::MAX_PENDING,
     group::Group,
     trace::Record,
@@ -51,12 +54,17 @@ fn metadata(g: &mut Group, serial: &mut usize, j: &Journal, id: usize) -> Result
     if added != d.outputs || mask != d.tasks {
         return Err(m::LINEAGE);
     }
-    let mut locks = d.locks;
-    while locks != 0 {
-        let i = locks.trailing_zeros() as usize;
-        locks &= locks - 1;
-        g.owners[i] = image.owners[i];
-        g.lock_vc[i] = image.locks[i];
+    if d.locks != 0 {
+        let Effect::Locks { owners, clocks } = &image.effect else {
+            return Err(m::LINEAGE);
+        };
+        let mut locks = d.locks;
+        while locks != 0 {
+            let i = locks.trailing_zeros() as usize;
+            locks &= locks - 1;
+            g.owners[i] = owners[i] as usize;
+            g.lock_vc[i] = clocks[i];
+        }
     }
     g.cursor = image.actor % crate::N + 1;
     g.lr_owner = 0;
@@ -78,8 +86,14 @@ impl Draft {
             let d = &j.entries[id].delta;
             let im = &j.images[id];
             let pending = &mut self.group.disk.pending_len;
+            if d.queue_full && *pending as usize != MAX_PENDING {
+                return Err(m::QUEUE);
+            }
             match im.event {
                 event::BLK_WRITE => {
+                    if !matches!(im.effect, Effect::Write(_)) {
+                        return Err(m::LINEAGE);
+                    }
                     if *pending as usize >= MAX_PENDING || *pending + 1 != im.pending {
                         return Err(m::QUEUE);
                     }
@@ -142,16 +156,10 @@ impl Core {
                         .observe(&mut self.vm.pool, g, &mut scratch, im.actor, w, a);
                 }
             }
-            match im.event {
-                event::BLK_WRITE => {
-                    g.disk
-                        .write(&mut self.vm.pool, im.object, &im.sector)
-                        .unwrap();
-                }
-                event::BLK_FLUSH => {
-                    g.disk.flush(&mut self.vm.pool);
-                }
-                _ => {}
+            if let Effect::Write(sector) = &im.effect {
+                g.disk.write(&mut self.vm.pool, im.object, sector).unwrap();
+            } else if im.event == event::BLK_FLUSH {
+                g.disk.flush(&mut self.vm.pool);
             }
         }
         metadata(&mut self.group, &mut self.output_serial, j, key).unwrap();

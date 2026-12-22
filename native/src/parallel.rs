@@ -5,7 +5,7 @@ use crate::{
     execute::Request,
     group::Group,
     memory::Catalog,
-    trace::Record,
+    trace::{Record, Trace},
     Core, HARTS,
 };
 use core::{
@@ -32,11 +32,11 @@ struct Exchange {
     serial: usize,
     outcome: Reply,
     samples: crate::rules::Samples,
-    records: [Record; TRIAL_STEPS],
+    trace: Trace,
 }
 impl Exchange {
-    fn append(&self, trace: &mut crate::trace::Trace, mut parent: usize) -> usize {
-        for &row in &self.records[..self.outcome.e] {
+    fn append(&self, trace: &mut Trace, mut parent: usize) -> usize {
+        for &row in self.trace.trial_records() {
             parent = trace.add(Record { parent, ..row });
         }
         parent
@@ -57,7 +57,7 @@ impl Exchange {
         serial: 0,
         outcome: Reply::OK,
         samples: crate::rules::Samples::EMPTY,
-        records: [Record::EMPTY; TRIAL_STEPS],
+        trace: Trace::EMPTY,
     };
 }
 struct Lane {
@@ -117,12 +117,12 @@ pub fn serve(k: &mut Core) -> *const Frame {
     loop {
         wait(lane, PREPARE);
         let cfg = {
-            let shared = unsafe { &*lane.shared.get() };
+            let shared = unsafe { &mut *lane.shared.get() };
             k.vm.borrow_extra(&shared.extra);
             k.group.import(&mut k.vm, &shared.group);
             k.history.import(&mut k.vm.pool, &shared.history);
             k.group.head = 0;
-            k.trace.sequence = 0;
+            k.trace.begin_trial(&mut shared.trace);
             k.output_serial = shared.serial;
             shared.cfg
         };
@@ -138,7 +138,7 @@ pub fn serve(k: &mut Core) -> *const Frame {
     }
 }
 
-pub fn complete(k: &Core) {
+pub fn complete(k: &mut Core) {
     let lane = &LANES[k.id - 1];
     let shared = unsafe { &mut *lane.shared.get() };
     shared.group = k.group;
@@ -148,7 +148,10 @@ pub fn complete(k: &Core) {
     if k.run.cfg.infer {
         shared.samples = k.samples;
     }
-    k.trace.copy_prefix(&mut shared.records[..k.run.steps]);
+    // Publish the worker's exclusive buffer along with its outcome. The
+    // worker can take it back only after hart 0 sends the next PREPARE.
+    debug_assert_eq!(k.trace.sequence, shared.outcome.e);
+    core::mem::swap(&mut k.trace, &mut shared.trace);
     if RACE_EARLY.load(Acquire) != 0 {
         let bug_mode = RACE_BUG.load(Acquire) != 0;
         let won = if bug_mode {
@@ -321,10 +324,7 @@ impl Core {
         let Some(s) = self.finished_lane(id) else {
             return Reply::error(err::STALE);
         };
-        if seq == 0 || seq > s.outcome.e {
-            return Reply::error(err::NOENT);
-        }
-        s.records[seq - 1].part(part)
+        s.trace.read(seq, part)
     }
     pub fn adopt(&mut self, id: usize) -> Reply {
         if id == 0 || id > self.lanes {

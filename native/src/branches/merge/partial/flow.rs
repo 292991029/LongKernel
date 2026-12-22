@@ -130,8 +130,12 @@ impl Flow {
         if d.observed {
             self.witness(self.prior, cut, i, m::FLOW_CLOCK, 0);
         }
-        if d.queue_seq != 0 {
+        if d.queue_seq != 0 || d.queue_full {
             self.witness(self.queue, cut, i, m::FLOW_QUEUE, im.object);
+            if d.queue_full && self.queue == 0 && self.pending as usize != crate::disk::MAX_PENDING
+            {
+                cut.pieces[i].direct(m::QUEUE);
+            }
         }
         for op in j.data.accesses(im) {
             let a = op.access();

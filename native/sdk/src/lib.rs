@@ -128,6 +128,12 @@ mod calls {
         branch_ctl(id,action,first,second,third,fourth) => BRANCH_CTL;
         branch_merge(first,second,flags) => BRANCH_MERGE;
         merge_info(part,index,other) => MERGE_INFO;
+        branch_derive(source,goal,key,detail,max_steps,budget_us) => BRANCH_DERIVE;
+        derive_info(part,index) => DERIVE_INFO;
+        history_create(source,rows,bytes,uses,steps,flags) => HISTORY_CREATE;
+        history_info(id,part,index) => HISTORY_INFO;
+        history_ctl(id,action,rows,bytes,uses,steps) => HISTORY_CTL;
+        history_derive(id,goal,key,detail,max_steps,budget_us) => HISTORY_DERIVE;
         follow(waiter,max_steps,budget_us) => FOLLOW;
         head() => HEAD;
         trace(sequence,part) => TRACE;

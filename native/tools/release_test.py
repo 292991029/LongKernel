@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 
 import kernel as k
-from native.tools import slice_test
+from native.tools import derive_test, slice_test
 from native.tools.merge_test import MERGE_APPS, MERGE_DISK, oracle
 from native.tools.package import FULL, SDK
 from native.tools.verify import need
@@ -112,6 +112,23 @@ void _start(void) {
         )
 
 
+def derive_examples(sdk, config, test, name="DERIVE"):
+    """The two snippets are complete public clients. Compile exactly what the reader sees."""
+    manual = (sdk / f"{name}.md").read_text(encoding="utf-8")
+    for language, suffix in (("rust", "rs"), ("c", "c")):
+        code = manual.split("```" + language + "\n", 1)[1].split("```", 1)[0]
+        source = "manual." + suffix
+        (sdk / source).write_text(code, encoding="utf-8")
+        run(sdk, "build.py", source, "-o", "manual.elf", env=config)
+        test(
+            "kernel.py",
+            "run",
+            sdk / "manual.elf",
+            "--prebuilt",
+            marker=f"{name} MANUAL {language.upper()} PASS",
+        )
+
+
 def verify_release():
     root = k.BUILD.resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -148,8 +165,41 @@ def verify_release():
         test("tools/setup.py", "--offline", "--qemu-only", marker="QEMU emulator")
         need(not (tool / "rust").exists(), "Prebuilt test unexpectedly has a compiler")
         test("kernel.py", "run", "one", "--prebuilt", marker="ONE PASS")
+        examples = derive_test.DERIVE_APPS | derive_test.ARCHIVE_APPS
+        devices = derive_test.DERIVE_DISK | derive_test.ARCHIVE_DISK
+        for name in (
+            "derive",
+            "extract",
+            "reroute",
+            "derive-c",
+            "derivedisk",
+            *derive_test.ARCHIVE_APPS,
+        ):
+            extra = ["--fail-write", str(devices[name])] if name in devices else []
+            test(
+                "kernel.py",
+                "run",
+                name,
+                "--prebuilt",
+                "--harts",
+                "4",
+                *extra,
+                marker=examples[name],
+            )
         test("kernel.py", "run", "shared", "--prebuilt", "--harts", "4", marker="SHARED PASS")
         test("kernel.py", "run", "subpage", "--prebuilt", "--harts", "4", marker="SUBPAGE PASS")
+        test("kernel.py", "run", "history", "--prebuilt", "--harts", "4", marker="page_rollback=4")
+        test(
+            "kernel.py",
+            "run",
+            "slicequeue",
+            "--prebuilt",
+            "--harts",
+            "4",
+            "--fail-write",
+            "15",
+            marker="SLICE QUEUE PASS",
+        )
         test(
             "kernel.py",
             "run",
@@ -358,7 +408,7 @@ def verify_release():
         test("kernel.py", "replay", "power.lkr", "--harts", "4", marker="REPLAY PASS | cases=2")
         need(not (tool / "rust").exists(), "Portable replay tried to install a compiler")
         test("tools/setup.py", "--offline", "--with-c", marker="0.14.1")
-        test("kernel.py", "test", marker="PASS 515 total boots")
+        test("kernel.py", "test", marker="PASS 651 total boots")
         test("kernel.py", "report", "--no-build", "--harts", "4", "-o", "replay.md")
         replay = (native / "replay.md").read_text(encoding="utf-8")
         locations = [row for row in replay.splitlines() if row.startswith("| `race_pc` |")]
@@ -484,8 +534,10 @@ def verify_release():
         )
         merge_examples(sdk, config, test)
         merge_examples(sdk, config, test, "PARTIAL")
-        disks = MERGE_DISK | slice_test.SLICE_DISK
-        for name, marker in (MERGE_APPS | slice_test.SLICE_APPS).items():
+        derive_examples(sdk, config, test)
+        derive_examples(sdk, config, test, "HISTORY")
+        disks = MERGE_DISK | slice_test.SLICE_DISK | devices
+        for name, marker in (MERGE_APPS | slice_test.SLICE_APPS | examples).items():
             src = name[:-2] + ".c" if name.endswith("-c") else name + ".rs"
             app = name + ".elf"
             run(sdk, "build.py", "examples/" + src, "-o", app, env=config)
@@ -515,31 +567,38 @@ def verify_release():
             "180",
             marker="MERGE MATRIX PASS | graphs=4096 full=543 cycles=3553 receipts=11909",
         )
-        batch = slice_test.references()[::8]
-        (sdk / "slices.bin").write_bytes(b"".join(batch))
-        run(sdk, "build.py", "examples/slicematrix.rs", "-o", "slicematrix.elf", env=config)
-        run(
-            sdk,
-            "build.py",
-            "--bundle",
-            "slicematrix.elf",
-            "--input",
-            "slices.bin",
-            "-o",
-            "slices.lkb",
-            env=config,
-        )
-        test(
-            "kernel.py",
-            "run",
-            sdk / "slices.lkb",
-            "--prebuilt",
-            "--harts",
-            "4",
-            "--timeout",
-            "180",
-            marker=slice_test.marker(slice_test.expected(batch)),
-        )
+        for suite, name in (
+            (slice_test, "slicematrix"),
+            (derive_test, "derivematrix"),
+            (derive_test, "archivematrix"),
+        ):
+            batch = suite.references()[::8]
+            (sdk / f"{name}.bin").write_bytes(b"".join(batch))
+            run(sdk, "build.py", f"examples/{name}.rs", "-o", f"{name}.elf", env=config)
+            run(
+                sdk,
+                "build.py",
+                "--bundle",
+                f"{name}.elf",
+                "--input",
+                f"{name}.bin",
+                "-o",
+                f"{name}.lkb",
+                env=config,
+            )
+            test(
+                "kernel.py",
+                "run",
+                sdk / f"{name}.lkb",
+                "--prebuilt",
+                "--harts",
+                "4",
+                "--timeout",
+                "180",
+                marker=suite.marker(suite.expected(batch), archive=True)
+                if name == "archivematrix"
+                else suite.marker(suite.expected(batch)),
+            )
         (sdk / "input.bin").write_bytes(bytes(range(256)))
         for app, marker in [("cause.elf", "CAUSE C PASS"), ("causal.elf", "CAUSAL PASS")]:
             run(

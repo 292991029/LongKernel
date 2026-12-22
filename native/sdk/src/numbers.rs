@@ -1,6 +1,6 @@
 //! Single source for numeric ABI constants and the generated C definitions.
 pub const ABI_MAJOR: usize = 1;
-pub const ABI_MINOR: usize = 13;
+pub const ABI_MINOR: usize = 15;
 pub const IMAGE: usize = 0x40000000;
 pub const SHARED: usize = 0x401e0000;
 pub const SHARED_PAGES: usize = 2;
@@ -75,6 +75,12 @@ pub mod op {
     pub const BRANCH_CTL: usize = 0x4c3e;
     pub const BRANCH_MERGE: usize = 0x4c3f;
     pub const MERGE_INFO: usize = 0x4c40;
+    pub const BRANCH_DERIVE: usize = 0x4c41;
+    pub const DERIVE_INFO: usize = 0x4c42;
+    pub const HISTORY_CREATE: usize = 0x4c43;
+    pub const HISTORY_INFO: usize = 0x4c44;
+    pub const HISTORY_CTL: usize = 0x4c45;
+    pub const HISTORY_DERIVE: usize = 0x4c46;
 }
 
 pub mod feature {
@@ -102,6 +108,93 @@ pub mod feature {
     pub const BRANCH: usize = 2097152;
     pub const MERGE: usize = 4194304;
     pub const PARTIAL_MERGE: usize = 8388608;
+    pub const DERIVE: usize = 16777216;
+    pub const HISTORY: usize = 33554432;
+}
+
+pub mod history {
+    pub const CAPACITY: usize = 8;
+    pub const ID_BIT: usize = 0x8000000000000000;
+    pub const MAX_ROWS: usize = 192;
+    pub const MEASURE: usize = 1;
+    pub const SUSPEND: usize = 2;
+
+    pub const STATS: usize = 0;
+    pub const LIST: usize = 1;
+    pub const STATUS: usize = 2;
+    pub const LIMITS: usize = 3;
+    pub const USAGE: usize = 4;
+    pub const COST: usize = 5;
+    pub const ROW: usize = 6;
+    pub const POOL: usize = 7;
+    pub const CAP: usize = 8;
+
+    pub const PAUSE: usize = 1;
+    pub const RESUME: usize = 2;
+    pub const SET_LIMITS: usize = 4;
+    pub const DROP: usize = 6;
+    pub const READY: usize = 1;
+    pub const PAUSED: usize = 2;
+    pub const LIMITED: usize = 3;
+}
+
+pub mod derive {
+    // A goal names work on a source branch beyond the current main image.
+    pub const ALL: usize = 0;
+    pub const EMIT: usize = 1;
+    pub const TASK: usize = 2;
+    pub const MEMORY: usize = 3;
+    pub const REPLY: usize = 4;
+    pub const SECTOR: usize = 5;
+    pub const VALUE: usize = 6;
+    pub const PLAN: usize = 256;
+    pub const MAX_STEPS: usize = 65535;
+    pub const MAX_REPLANS: usize = 8;
+
+    pub const PLANNED: usize = 1;
+    pub const BUILT: usize = 2;
+    pub const REFUSED: usize = 3;
+    pub const EMPTY: usize = 4;
+
+    // DERIVE_INFO tables.
+    pub const SUMMARY: usize = 0;
+    pub const REQUEST: usize = 1;
+    pub const TOTAL: usize = 2;
+    pub const WORK: usize = 3;
+    pub const ROW: usize = 4;
+    pub const LINK: usize = 5;
+    pub const DETAIL: usize = 6;
+    pub const COST: usize = 7;
+    pub const REPLANS: usize = 8;
+    pub const REVISION: usize = 9;
+
+    // Row states. LINK uses merge::FLOW_* or GOAL.
+    pub const OMITTED: usize = 0;
+    pub const NEEDED: usize = 1;
+    pub const STARTED: usize = 2;
+    pub const REUSED: usize = 3;
+    pub const REDONE: usize = 4;
+    pub const COVERED: usize = 5;
+    pub const GOAL: usize = 0;
+
+    // Refusal reasons and local causes of re-execution.
+    pub const HISTORY: usize = 1;
+    pub const LINEAGE: usize = 2;
+    pub const STATE: usize = 3;
+    pub const COLLISION: usize = 4;
+    pub const CHANGED: usize = 5;
+    pub const CONTINUATION: usize = 6;
+    pub const OBSERVED: usize = 7;
+    pub const STEPS: usize = 8;
+    pub const TIME: usize = 9;
+    pub const SPACE: usize = 10;
+    pub const DIVERGED: usize = 11;
+    pub const FAULT: usize = 12;
+    pub const MISSED: usize = 13;
+    pub const DISK: usize = 14;
+    pub const OVERFLOW: usize = 15;
+    pub const PROOF: usize = 16;
+    pub const PATH: usize = 17;
 }
 
 pub mod branch {
@@ -384,6 +477,7 @@ pub mod event {
     pub const BRANCH_ADOPT: usize = 25;
     pub const QUOTA: usize = 26;
     pub const BRANCH_MERGE: usize = 27;
+    pub const REUSE: usize = 28;
 }
 
 pub mod stop {

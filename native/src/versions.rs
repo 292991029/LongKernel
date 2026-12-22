@@ -267,12 +267,16 @@ impl Mail {
         len: 0,
         epoch: 0,
     };
-    fn publish(&mut self, g: &mut Group) -> usize {
+    fn publish(&mut self, g: &mut Group) -> (usize, usize) {
+        let mut published = 0;
         self.read = 0;
         self.len = 0;
         self.epoch += 1;
         for id in 1..=g.count {
             let t = &mut g.tasks[id];
+            if t.nout != 0 {
+                published |= bit(id);
+            }
             for &item in &t.pending[..t.nout] {
                 self.items[self.len] = Posted { from: id, item };
                 self.len += 1;
@@ -280,7 +284,7 @@ impl Mail {
             t.nout = 0;
         }
         self.items[..self.len].sort_unstable_by_key(|p| p.item.serial);
-        self.len
+        (self.len, published)
     }
     pub fn take(&mut self) -> Reply {
         if self.read == self.len {
@@ -310,8 +314,8 @@ impl Core {
             Ok(w) => w,
             Err(e) => return Reply::error(e),
         };
-        let n = self.mail.publish(&mut self.group);
-        self.branches.clear(&mut self.vm.pool);
+        let (n, published) = self.mail.publish(&mut self.group);
+        self.branches.committed(&mut self.vm.pool, published);
         self.versions.clear(&mut self.vm.pool);
         Reply::data(n, self.mail.epoch, self.group.head, written, 0, 0)
     }
@@ -348,25 +352,44 @@ impl Core {
                 }
             }
             g.lr_owner = 0;
+            // A zero store still allocates its page and changes DIGEST.
+            // Restore the frame itself only if every writer since the mark
+            // is being rewound. This also avoids COW just to undo a page.
+            const WORDS: usize = PAGE / 8;
+            for (page, current) in g.shared.frames.iter_mut().enumerate() {
+                let before = m.group.shared.frames[page];
+                if *current == before {
+                    continue;
+                }
+                let writers = &m.relations.sh_word_writers[page * WORDS..(page + 1) * WORDS];
+                if writers.iter().any(|&ids| ids as usize & !set != 0) {
+                    continue;
+                }
+                if *current != 0 {
+                    self.vm.pool.release(*current);
+                }
+                if before != 0 {
+                    self.vm.pool.retain(before);
+                }
+                *current = before;
+            }
             for (chunk_idx, &bits) in m.relations.sh_word_touched.iter().enumerate() {
                 let mut b = bits;
                 while b != 0 {
                     let off = b.trailing_zeros() as usize;
                     let w = chunk_idx * 64 + off;
                     let rollback_write = m.relations.sh_word_writers[w] as usize & set != 0;
-                    if rollback_write {
-                        let page = w / (PAGE / 8);
-                        let byte_off = (w % (PAGE / 8)) * 8;
-                        let old_pa = m.group.shared.frames[page];
+                    let page = w / WORDS;
+                    let old_pa = m.group.shared.frames[page];
+                    if rollback_write && g.shared.frames[page] != old_pa {
+                        let byte_off = (w % WORDS) * 8;
                         let old_val = if old_pa == 0 {
                             0u64
                         } else {
                             unsafe { core::ptr::read((old_pa + byte_off) as *const u64) }
                         };
-                        if old_val != 0 || g.shared.frames[page] != 0 {
-                            let pa = self.vm.ensure_shared_writable(&mut g.shared, page);
-                            unsafe { core::ptr::write((pa + byte_off) as *mut u64, old_val) };
-                        }
+                        let pa = self.vm.ensure_shared_writable(&mut g.shared, page);
+                        unsafe { core::ptr::write((pa + byte_off) as *mut u64, old_val) };
                     }
                     self.history.restore_word(
                         &mut self.vm.pool,
@@ -376,20 +399,6 @@ impl Core {
                         if rollback_write { u8::MAX } else { 0 },
                     );
                     b &= b - 1;
-                }
-            }
-            for page in 0..lk::SHARED_PAGES {
-                if m.group.shared.frames[page] == 0 && g.shared.frames[page] != 0 {
-                    let pa = g.shared.frames[page];
-                    let zero = unsafe {
-                        core::slice::from_raw_parts(pa as *const u64, PAGE / 8)
-                            .iter()
-                            .all(|&w| w == 0)
-                    };
-                    if zero {
-                        self.vm.pool.release(pa);
-                        g.shared.frames[page] = 0;
-                    }
                 }
             }
             for k in 0..LOCKS {

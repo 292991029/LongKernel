@@ -1,6 +1,6 @@
 //! Bounded dispatch post-images for causal cuts. No retained task, shared,
 //! history or block frame references. Dropping a tip recycles whole chains.
-use super::journal::{Delta, TIPS};
+use super::journal::{Delta, ENTRIES, TIPS};
 use crate::{
     arch::Frame,
     group::{Clock, Group, Output, Task, LOCKS, OUT},
@@ -16,6 +16,9 @@ const WORDS: usize = CHUNK / 8;
 type Page = [u64; PAGE / 8];
 const _: () = assert!(PAGE.is_multiple_of(CHUNK) && PAGE * SLOTS / CHUNK <= u16::MAX as usize);
 pub(super) const OPERATIONS: usize = 32768;
+// Only an AMO needs a second value. Exhausting this optional evidence
+// forces U-mode execution, without shrinking any existing journal limit.
+pub(super) const AMO_INPUTS: usize = 4096;
 pub(super) const PATCHES: usize = 16384;
 pub(super) const CONTEXTS: usize = 1024;
 
@@ -93,9 +96,8 @@ impl<T: Copy, const LEN: usize> Arena<T, LEN> {
     }
 }
 
-// Offsets only address the shared mapping. Keep a complete RV64 access
-// (including acquire/release) in 12 bytes instead of retaining two usize
-// fields and padding in every one of the 32K log entries.
+// One payload holds the consumed bytes for a load and the produced
+// bytes for a store. AMOs put their extra input in a parallel chain.
 const _: () = assert!(PAGE * lk::SHARED_PAGES <= u16::MAX as usize + 1);
 #[derive(Clone, Copy)]
 pub(super) struct Op {
@@ -284,37 +286,60 @@ impl PatchArena {
     }
 }
 
+// A dispatch ends at one syscall, fault or preemption. A successful
+// BLK_WRITE cannot also transfer locks. EXIT may transfer all eight.
+#[derive(Clone, Copy)]
+pub(super) enum Effect {
+    None,
+    Locks {
+        clocks: [Clock; LOCKS],
+        owners: [u8; LOCKS],
+    },
+    Write([u8; SECTOR]),
+    Read([u8; SECTOR]),
+}
+const _: () = assert!(crate::N <= u8::MAX as usize);
+
 #[derive(Clone, Copy)]
 pub(super) struct Image {
     pub at: [u64; TIPS],
+    // Read-only observers use dense ranks and never append.
+    pub frozen: [u16; lk::history::CAPACITY],
     pub seq: usize,
     pub event: usize,
     pub actor: usize,
     pub object: usize,
-    pub locks: [Clock; LOCKS],
-    pub owners: [usize; LOCKS],
-    pub sector: [u8; SECTOR],
+    pub args: [usize; 3],
+    pub policy: u8,
+    pub dispatches: u32,
+    pub effect: Effect,
     pub pending: u8,
     pub continued: bool,
     pub lost: bool,
     ops: Chain,
+    amo_inputs: Chain,
+    shared_log: u16,
     tasks: Chain,
     patches: Chain,
 }
 impl Image {
     pub const EMPTY: Self = Self {
         at: [0; TIPS],
+        frozen: [0; lk::history::CAPACITY],
         seq: 0,
         event: 0,
         actor: 0,
         object: 0,
-        locks: [[0; crate::N + 1]; LOCKS],
-        owners: [0; LOCKS],
-        sector: [0; SECTOR],
+        args: [0; 3],
+        policy: 0,
+        dispatches: 0,
+        effect: Effect::None,
         pending: 0,
         continued: false,
         lost: false,
         ops: Chain::EMPTY,
+        amo_inputs: Chain::EMPTY,
+        shared_log: 0,
         tasks: Chain::EMPTY,
         patches: Chain::EMPTY,
     };
@@ -322,6 +347,8 @@ impl Image {
 
 pub(super) struct Store {
     ops: Arena<Op, OPERATIONS>,
+    amo_inputs: Arena<[u8; 8], AMO_INPUTS>,
+    owners: [u16; ENTRIES],
     tasks: Arena<Context, CONTEXTS>,
     patches: PatchArena,
     original: [usize; SLOTS],
@@ -331,18 +358,29 @@ pub(super) struct Store {
 impl Store {
     pub const EMPTY: Self = Self {
         ops: Arena::new(Op::EMPTY),
+        amo_inputs: Arena::new([0; 8]),
+        owners: [0; ENTRIES],
         tasks: Arena::new(Context::EMPTY),
         patches: PatchArena::EMPTY,
         original: [0; SLOTS],
         scratch: [[0; PAGE / 8]; SLOTS],
     };
     fn recycle(&mut self, image: &mut Image) {
-        self.ops
-            .release(core::mem::replace(&mut image.ops, Chain::EMPTY));
         self.tasks
             .release(core::mem::replace(&mut image.tasks, Chain::EMPTY));
-        self.patches
-            .release(core::mem::replace(&mut image.patches, Chain::EMPTY));
+        let ops = core::mem::replace(&mut image.ops, Chain::EMPTY);
+        let amo = core::mem::replace(&mut image.amo_inputs, Chain::EMPTY);
+        let patches = core::mem::replace(&mut image.patches, Chain::EMPTY);
+        if let Some(i) = core::mem::take(&mut image.shared_log).checked_sub(1) {
+            let count = &mut self.owners[i as usize];
+            *count -= 1;
+            if *count != 0 {
+                return;
+            }
+        }
+        self.ops.release(ops);
+        self.amo_inputs.release(amo);
+        self.patches.release(patches);
     }
     pub fn release(&mut self, image: &mut Image) {
         self.recycle(image);
@@ -355,12 +393,17 @@ impl Store {
         self.tasks.release(previous.tasks);
         let mut patches = previous.patches;
         self.patches.extend(&mut patches, current.patches);
-        *previous = Image { patches, ..current };
+        *previous = Image {
+            patches,
+            dispatches: previous.dispatches + current.dispatches,
+            ..current
+        };
     }
 }
 impl Image {
     pub fn quiet(&self) -> bool {
         !self.lost
+            && self.shared_log == 0
             && matches!(self.event, event::YIELD | event::TIMER | event::LIMIT)
             && self.ops.first == 0
     }
@@ -378,7 +421,7 @@ impl Store {
             }
         }
     }
-    pub fn shared(&mut self, im: &mut Image, g: &Group, a: Access) {
+    pub fn shared(&mut self, im: &mut Image, g: &Group, a: Access, input: [u8; 8]) {
         if im.lost {
             return;
         }
@@ -390,10 +433,15 @@ impl Store {
                 | ((a.atomic as u8) * Op::ATOMIC)
                 | ((a.aq as u8) * Op::AQ)
                 | ((a.rl as u8) * Op::RL),
-            value: [0; 8],
+            value: input,
         };
         if a.write {
             Vm::read_shared_bytes(&g.shared, a.offset, &mut op.value[..a.width]);
+            if a.read {
+                // This chain is a prefix. No node can be recycled or
+                // become available in the middle of a single dispatch.
+                self.amo_inputs.push(&mut im.amo_inputs, input);
+            }
         }
         im.lost = !self.ops.push(&mut im.ops, op);
     }
@@ -438,19 +486,29 @@ impl Store {
         im.event = r.event;
         im.actor = r.actor;
         im.object = r.object;
+        im.policy = r.policy as u8;
+        im.dispatches = im.dispatches.max(1);
         im.pending = g.disk.pending_len;
-        if r.event == event::BLK_WRITE {
-            im.sector = *g.disk.pending_data(im.pending as usize - 1);
-        }
-        if d.locks != 0 {
-            im.locks = g.lock_vc;
-            im.owners = g.owners;
-        }
         if im.lost {
             self.recycle(im);
             return;
         }
-        self.patches(im, &g.tasks[r.actor]);
+        if r.event == event::BLK_WRITE {
+            debug_assert_eq!(d.locks, 0);
+            im.effect = Effect::Write(*g.disk.pending_data(im.pending as usize - 1));
+        } else if r.event == event::BLK_READ {
+            let mut sector = [0; SECTOR];
+            g.disk.read(r.object, &mut sector);
+            im.effect = Effect::Read(sector);
+        } else if d.locks != 0 {
+            im.effect = Effect::Locks {
+                clocks: g.lock_vc,
+                owners: g.owners.map(|tid| tid as u8),
+            };
+        }
+        if im.shared_log == 0 {
+            self.patches(im, &g.tasks[r.actor]);
+        }
         let mut tasks = d.tasks;
         while tasks != 0 {
             let tid = tasks.trailing_zeros() as usize + 1;
@@ -473,6 +531,50 @@ impl Store {
     }
     pub fn accesses(&self, im: &Image) -> impl Iterator<Item = &Op> {
         self.ops.items(im.ops)
+    }
+    pub fn cost(&self, im: &Image) -> super::archive::Cost {
+        let ops = self.accesses(im).count();
+        let amo = self.amo_inputs(im).count();
+        let contexts = self.contexts(im).count();
+        let patches = self.patches.items(im.patches).count();
+        let bytes = size_of::<super::journal::Entry>()
+            + size_of::<Image>()
+            + ops * size_of::<Link<Op>>()
+            + amo * size_of::<Link<[u8; 8]>>()
+            + contexts * size_of::<Link<Context>>()
+            + patches * (CHUNK + 2 * size_of::<u16>());
+        super::archive::Cost {
+            rows: 1,
+            bytes,
+            ops,
+            amo,
+            contexts,
+            patches,
+        }
+    }
+    pub fn amo_inputs(&self, im: &Image) -> impl Iterator<Item = &[u8; 8]> {
+        self.amo_inputs.items(im.amo_inputs)
+    }
+    // Share only immutable U-mode work. A derived event has its own
+    // identity, contexts, kernel decisions, clocks and membership bits.
+    // Each nonempty counter owns at least one image, so a new image
+    // always has a free counter when it first shares its log.
+    pub fn share_user(&mut self, old: &mut Image, im: &mut Image, d: &mut Delta) {
+        if old.shared_log == 0 {
+            let i = self.owners.iter().position(|&n| n == 0).unwrap();
+            self.owners[i] = 1;
+            old.shared_log = i as u16 + 1;
+        }
+        self.owners[old.shared_log as usize - 1] += 1;
+        im.shared_log = old.shared_log;
+        im.ops = old.ops;
+        im.amo_inputs = old.amo_inputs;
+        im.patches = old.patches;
+        im.dispatches = old.dispatches;
+        im.continued = old.continued;
+        for op in self.accesses(old) {
+            d.shared(op.access());
+        }
     }
     pub fn contexts(&self, im: &Image) -> impl Iterator<Item = &Context> {
         self.tasks.items(im.tasks)

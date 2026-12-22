@@ -420,16 +420,18 @@ impl Core {
             page_write[p] |= effect.write;
         };
 
+        // Preserve the actual input before an AMO overwrites it. This also
+        // separates a signed load's raw bytes from its extended register.
+        let mut input = [0u8; 8];
         match access {
             Access::Load {
                 rd, width, signed, ..
             } => {
-                let mut buf = [0u8; 8];
-                Vm::read_shared_bytes(&self.group.shared, offset, &mut buf[..width]);
+                Vm::read_shared_bytes(&self.group.shared, offset, &mut input[..width]);
                 for w in first_word..=last_word {
                     observe(&mut self.group, &mut self.versions, &mut self.vm.pool, w);
                 }
-                let mut raw = u64::from_le_bytes(buf);
+                let mut raw = u64::from_le_bytes(input);
                 if self.run.cfg.infer {
                     raw = self.observe_value(offset, width, raw as usize, false) as u64;
                 }
@@ -449,9 +451,8 @@ impl Core {
                 }
             }
             Access::Lr { rd, width, .. } => {
-                let mut buf = [0u8; 8];
-                Vm::read_shared_bytes(&self.group.shared, offset, &mut buf[..width]);
-                let val = extend(u64::from_le_bytes(buf), width, width == 4) as usize;
+                Vm::read_shared_bytes(&self.group.shared, offset, &mut input[..width]);
+                let val = extend(u64::from_le_bytes(input), width, width == 4) as usize;
                 write_reg(&mut self.group.tasks[id].frame, rd, val);
                 self.group.lr_owner = id as u8;
                 self.group.lr_offset = offset as u16;
@@ -487,9 +488,8 @@ impl Core {
             Access::Amo {
                 op, rd, rs2, width, ..
             } => {
-                let mut buf = [0u8; 8];
-                Vm::read_shared_bytes(&self.group.shared, offset, &mut buf[..width]);
-                let old_raw = u64::from_le_bytes(buf);
+                Vm::read_shared_bytes(&self.group.shared, offset, &mut input[..width]);
+                let old_raw = u64::from_le_bytes(input);
                 let rhs = read_reg(&self.group.tasks[id].frame, rs2) as u64;
                 let new_val = apply_amo(op, old_raw, rhs, width);
                 let out = new_val.to_le_bytes();
@@ -507,7 +507,7 @@ impl Core {
         }
 
         if !failed_sc {
-            self.branches.record_access(&self.group, effect);
+            self.branches.record_access(&self.group, effect, input);
         }
         for p in 0..SHARED_PAGES {
             if page_read[p] && page_write[p] {

@@ -1,20 +1,52 @@
-# 龙核 LongKernel Native 1.13.0
+# 龙核 LongKernel Native 1.15.0
 
 在同一个内核现场，只改下一次调度，结果会怎样？
 
 这一版将决定权交给外部程序。启动时，QEMU 把一份独立的控制程序 ELF 交给内核。控制程序可以观察等待关系、创建任务、选择派发、冻结现场、试跑分支、局部恢复，以及选择哪批输出真正生效。
 
-**内核镜像**是 [LongKernel-rv64.elf](../dist/native/LongKernel-rv64.elf)。**外部接口**见 [ABI 1.13 手册](sdk/README.md)。**实测记录**见 [实验说明](实验说明.md)、[原始串口输出](../dist/native/checks/transcript.txt) 和 [QEMU 陷入记录摘要](../dist/native/checks/report.json)。
+**内核镜像**是 [LongKernel-rv64.elf](../dist/native/LongKernel-rv64.elf)。**外部接口**见 [ABI 1.15 手册](sdk/README.md)。**实测记录**见 [实验说明](实验说明.md)、[原始串口输出](../dist/native/checks/transcript.txt) 和 [QEMU 陷入记录摘要](../dist/native/checks/report.json)。
+
+## 分支销毁以后，结果还能取回来吗？
+
+```powershell
+python kernel.py run archive --prebuilt --harts 4
+python kernel.py run archive-c --prebuilt
+python kernel.py run archivelife --prebuilt --harts 4
+python kernel.py run archivepool --prebuilt
+python kernel.py run archivedisk --prebuilt --fail-write 1
+```
+
+`archive` 在任务 2 和 3 完成时保存历史，让来源继续执行任务 4，再销毁整个分支。物理页使用量回到创建分支之前。凭历史 ID 可以得到早先的 42。主线输入修改后，内核在新分支上重新计算得到 44。释放历史后，结果分支仍能独立采纳。
+
+内核最多同时管理 8 份历史和 8 个执行分支。历史持有可复用的记录，并对保留行数、逻辑字节、构建次数和真实派发单独记账。历史在同一次启动、同一工作组内可用，成功 `COMMIT` 后仍需重新判断任务和输入是否兼容。`RESET` 会释放全部历史。见[历史接口](sdk/HISTORY.md)和[对照实验](../dist/native/checks/histories.md)。
+
+## 输入变了，取出一条消息要重做多少计算？
+
+```powershell
+python kernel.py run derive --prebuilt --harts 4
+python kernel.py run extract --prebuilt --harts 4
+python kernel.py run reroute --prebuilt --harts 4
+python kernel.py run derive-c --prebuilt
+```
+
+`derive` 先把输入 10 算成 42。改成 11 后，前两项计算重做，整数除二仍得 5，后面包括 32 次让出的计算可以复用。改成 12 后，除二得到 6，下游必须重新运行，最终消息为 50。`extract` 只请求第一条消息，跳过不相关的任务，保留产生它的两份输入。分支停在交付点，续跑才得到 66。
+
+`reroute` 中任务 5 读取的地址依赖其他计算。输入变动后，内核先后替换两个生产者。在 `derive-c` 中 C 调用方先看依赖，再设置派发和时间预算。控制程序无需提供读写表或重做名单。
+
+`BRANCH_DERIVE` 以当前主线为起点，按来源分支的相对执行顺序建立一个独立分支。内核重放可复用的用户计算，重新处理内核调用，必要时把任务送回 U 模式。调用方用 `DERIVE_INFO` 查看每步的输入差异、依赖与计费。选取依赖与实际执行都在主核完成。采纳与发布仍由控制程序显式决定。见[接口手册](sdk/DERIVE.md)和[对照实验](../dist/native/checks/derivations.md)。
 
 ## 一条分支里有冲突，哪些成果还能用？
 
 ```powershell
 python kernel.py run slice --prebuilt --harts 4
 python kernel.py run prefix --prebuilt --harts 4
+python kernel.py run slicequeue --prebuilt --harts 4 --fail-write 15
 python kernel.py run prune-c --prebuilt
 ```
 
 `slice` 先让同一分支的 8 个任务都完成。主线抢先完成了任务 1。内核只接收任务 2 至 8，检查最终状态与从头执行一致。接着制造一次旧读，沿共享字节找到两层依赖，留下另三个独立结果。`prefix` 进一步保留单个任务在冲突前的寄存器、私有页和消息，在主线上恢复后得到 42。`prune-c` 演示 C 调用方读出冲突源和依赖路径。
+
+在 [slicequeue](probes/slicequeue.rs) 中，一个任务把临时盘的待写队列填满，另一个任务看到 `FULL`，暂存消息 666。主线修改了第一个任务的输入。合并时内核同时舍弃这批写入和消息 666，保留独立消息 42 和 55。参数错误在检查队列之前返回，不会产生这条依赖。
 
 控制程序在 `BRANCH_MERGE` 加 `PARTIAL` 选择部分合并。裁剪和恢复均在内核里完成。预览不改现场，应用时重算，外部发布仍需 `COMMIT`。参见[接口与边界](sdk/PARTIAL.md)、[对照实验](../dist/native/checks/slices.md)。
 
@@ -203,6 +235,8 @@ python kernel.py run build/controller.elf --module build/worker.elf --no-build -
 | 锁、同步消息、异常退出和唤醒 | S 模式 | [ipc.rs](src/ipc.rs) |
 | 快照、依赖闭包、输出发布、分支轨迹 | S 模式 | [versions.rs](src/versions.rs)、[trace.rs](src/trace.rs) |
 | 有界回滚、自动换序、选择继续执行的分支 | S 模式 | [guard.rs](src/guard.rs)、[execute.rs](src/execute.rs) |
+| 常驻分支、预算、按因果关系合并和裁剪 | S 模式 | [branches.rs](src/branches.rs)、[merge.rs](src/branches/merge.rs) |
+| 逆向选取依赖、判断复用、重做与按新地址修订 | S 模式 | [derive.rs](src/branches/derive.rs)、[plan.rs](src/branches/derive/plan.rs)、[replay.rs](src/branches/derive/replay.rs) |
 | 副核交接、独立试跑、采纳一条结果 | S 模式 | [parallel.rs](src/parallel.rs) |
 | 指定任务与输入、搜索规则、选取分支、解释结果 | 独立的 U 模式 ELF | [one.rs](probes/one.rs)、[search.rs](probes/search.rs)、[race.rs](probes/race.rs) |
 
@@ -214,7 +248,7 @@ python kernel.py run build/controller.elf --module build/worker.elf --no-build -
 - 每个工作组最多 8 个任务、8 把锁、8 个快照。主核另有 8 个常驻执行分支。每个任务最多 16 页可写数据和 4 页栈。总页池仍为 48 MiB，主核占 25 MiB，三个副核各有 1,962 页，剩余 2 页不分配。副核分别运行一份冻结现场。同一个工作组中的多个任务仍按顺序派发。
 - 默认 `--clock count` 使用 QEMU 单线程指令计时便于复现实验。`--clock wall` 使用多线程 TCG，受宿主机负载影响。试跑的实际总耗时包含状态复制和等待，分支内的时间单独返回。
 - 快照仅覆盖工作组。控制程序、设备、真实时间、已提交输出和完整轨迹不随回退而消失。局部恢复追踪可见的锁、同步消息和共享内存 64 位字级依赖。每组有两张 4 KiB 共享页（1024 个 64 位字），通过 Sv39 陷入仿真跟踪每个字的普通和 RV64A 原子访问。同一 8 字节内的普通读写仍可能被保守地算成冲突。跨核试跑复制可写页，同核普通快照使用写时复制。
-- 内核和 SDK 使用相同的发布版本 1.13.0，ABI 使用其中的主次版本 1.13。已接入可选的 VirtIO-MMIO v2 `virtio-blk` 与 PLIC 外部中断，支持分支私有块缓冲、`CRASH(subset_mask)` 掉电注入、硬件 `COMMIT` 落盘，以及宿主侧纯 Python DWARF 源码符号化报告（`kernel.py report`）。
+- 内核和 SDK 使用相同的发布版本 1.15.0，ABI 使用其中的主次版本 1.15。已接入可选的 VirtIO-MMIO v2 `virtio-blk` 与 PLIC 外部中断，支持分支私有块缓冲、`CRASH(subset_mask)` 掉电注入、硬件 `COMMIT` 落盘，以及宿主侧纯 Python DWARF 源码符号化报告（`kernel.py report`）。
 - [共享访问历史](src/history.rs) 按需分配，每个 4 KiB 块容纳 9 个共享字的历史。主线与快照之间共享这些块，首次更改时才复制。分支磁盘同样按需共享两页已刷新扇区和一页待写队列。通过 `SNAP_STATS(0..2)` 可以区分历史与磁盘的实际分配、复制与引用。
 - `BLK_FLUSH` 只改变分支内状态。`COMMIT` 负责向设备写入并在成功后发布消息。设备返回错误时会尝试补写旧值。跨扇区真实断电恢复仍依赖上层存储协议。
 

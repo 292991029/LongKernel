@@ -68,6 +68,8 @@ def clients(out):
                 "BRANCH.md",
                 "MERGE.md",
                 "PARTIAL.md",
+                "DERIVE.md",
+                "HISTORY.md",
             )
         )
         and f"[ABI {ABI} " in native,
@@ -86,7 +88,7 @@ def clients(out):
         )
     }
     need(
-        declared == documented and len(set(declared.values())) == len(declared) == 64,
+        declared == documented and len(set(declared.values())) == len(declared) == 70,
         "Mismatch between the public ABI numbers, C wrappers and SDK manual",
     )
     from native.tools.replay import OPS
@@ -116,6 +118,10 @@ def clients(out):
 
 def audit(path, name, output):
     counts = Counter()
+    derive_pcs = []
+    if name.startswith("derive-count-"):
+        derive_pcs = [int(pc, 16) for pc in re.findall(r"DERIVE YIELD pc=(0x[0-9a-f]+)", output)]
+        need(len(derive_pcs) == 3 and len(set(derive_pcs)) == 1, "Missing unique DERIVE worker PC")
     guard = []
     sample = {}
     stores = 0
@@ -169,6 +175,9 @@ def audit(path, name, output):
                 expected.pop(0)
             if desc == "user_ecall":
                 need(cause == 8 and interrupt == "0", line)
+                if derive_pcs and pc == derive_pcs[0]:
+                    counts["derive_yield_ecall"] += 1
+                    sample.setdefault("derive_yield_ecall", line.strip())
             if desc == "s_timer":
                 need(cause == 5 and interrupt == "1", line)
             if desc == "load_page_fault":
@@ -197,6 +206,13 @@ def audit(path, name, output):
             sample.setdefault(label, line.strip())
     need(counts["hart0_user_ecall"] > 0, f"{name} no U-mode syscalls in QEMU log")
     need(not expected, f"{name} failed to match GUARD handover in QEMU {expected}")
+    if derive_pcs:
+        # 32 yields on three reference runs, three old branches and
+        # precisely ONE replayed worker. No second-generation replays.
+        need(
+            counts["derive_yield_ecall"] == (3 + 3 + 1) * 32,
+            f"{name} incorrect DERIVE guest executions {counts}",
+        )
     if handover_events:
         sample.update(
             zip(("primary_fault", "accepted_emit", "continued_yield"), handover_events, strict=True)
@@ -456,6 +472,7 @@ def verify():
                         harts=h,
                         clock=clock,
                         fail_write=failures.get(app),
+                        trace=app == "derive" and clock == "count" and h in (1, 4),
                     )
         runs = records[start:]
         summary = {
@@ -482,7 +499,30 @@ def verify():
         if matrix:
             summary["matrix"] = matrix
             totals = matrix["summary"]
-        if matrix and file == "slices":
+        if matrix and file in ("derivations", "histories"):
+            rows += [
+                "",
+                "## 六任务目标提取和增量重执行",
+                "",
+                f"另用 {totals['boots']} 次启动遍历 {totals['graphs']} 张前向图，以任务 6 退出为目标。"
+                f"共选中 {totals['selected']} 个任务实例，其中 {totals['redone']} 个重新执行，{totals['reused']} 个完全复用。",
+                "",
+                "宿主按拓扑顺序分别计算新旧输入、每个任务的操作数和祖先集合。独立 RV64 程序核对入选范围、重算任务、退出值，再从当前主线直接派发入选任务并比较逻辑指纹及页数。",
+                "",
+                (
+                    "每张图先保留历史，销毁来源分支并确认其 ID 失效。构建成功后核对使用次数与实际派发，再释放历史并比较独立结果分支。"
+                    if file == "histories"
+                    else "单核和四核的 count 记录额外核对 QEMU 陷入日志。每次启动在同一条 YIELD 指令上应有 224 次用户态调用，分别来自三次来源执行、三次直接对照、一次重算，每次 32 条。"
+                ),
+                "",
+                "计时模式 | 核数 | 图数 | 入选 | 重算 | 完全复用",
+                "---|---|---|---|---|---",
+            ]
+            for trial in matrix["cases"]:
+                rows.append(
+                    f"{trial['clock']} | {trial['harts']} | {trial['graphs']} | {trial['selected']} | {trial['redone']} | {trial['reused']}"
+                )
+        elif matrix and file == "slices":
             rows += [
                 "",
                 "## 六个任务的前向依赖图",
@@ -520,6 +560,7 @@ def verify():
         (LOGS / f"{file}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (LOGS / f"{file}.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
+    from native.tools import derive_test
     from native.tools.merge_test import MERGE_APPS, MERGE_DISK, verify_matrix
     from native.tools.slice_test import SLICE_APPS, SLICE_DISK
     from native.tools.slice_test import verify_matrix as verify_slices
@@ -529,6 +570,23 @@ def verify():
     branch_suite(MERGE_APPS, MERGE_DISK, "merges", "执行分支的因果合并", matrix)
     slices = verify_slices(kernel, images["slicematrix"])
     branch_suite(SLICE_APPS, SLICE_DISK, "slices", "沿因果关系部分合并", slices)
+    derivations = derive_test.verify_matrix(kernel, images["derivematrix"])
+    branch_suite(
+        derive_test.DERIVE_APPS,
+        derive_test.DERIVE_DISK,
+        "derivations",
+        "按目标提取与增量重执行",
+        derivations,
+    )
+    histories = derive_test.verify_matrix(kernel, images["archivematrix"])
+    need(histories["summary"] == derivations["summary"], "History and live derivations differ")
+    branch_suite(
+        derive_test.ARCHIVE_APPS,
+        derive_test.ARCHIVE_DISK,
+        "histories",
+        "执行历史对象",
+        histories,
+    )
     case("cause-c", "CAUSE C PASS")
     case("cause-c-4", "CAUSE C PASS", app="cause-c", harts=4, payload=fixture)
     case("cause-c-tail", "CAUSE C PASS", app="cause-c", payload=fixture[:33])
@@ -574,6 +632,8 @@ def verify():
     report = {
         "merge": matrix["summary"],
         "slice": slices["summary"],
+        "derive": derivations["summary"],
+        "history": histories["summary"],
         "context": context,
         "graph": graph,
         "inference": inference,
@@ -586,7 +646,9 @@ def verify():
         + graph["boots"]
         + context["boots"]
         + matrix["summary"]["boots"]
-        + slices["summary"]["boots"],
+        + slices["summary"]["boots"]
+        + derivations["summary"]["boots"]
+        + histories["summary"]["boots"],
         "kernel": kernel.name,
         "bytes": kernel.stat().st_size,
         "version": VERSION,
@@ -605,6 +667,6 @@ def verify():
         f"PASS {len(records)} QEMU boots, {len(images)} external ELFs, kernel {report['bytes']} bytes"
     )
     print(
-        f"PASS {report['total_boots']} total boots incl. replay, analysis, adaptive scheduling, causal inference, conditional graphs, branch merges and causal cuts"
+        f"PASS {report['total_boots']} total boots incl. replay, analysis, adaptive scheduling, causal inference, conditional graphs, branch merges, causal cuts and derivations"
     )
     return kernel, images, report

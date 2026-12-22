@@ -16,6 +16,7 @@ SLICE_APPS = {
     "prefix": "PREFIX PASS",
     "sliceorder": "SLICE ORDER PASS",
     "slicedisk": "SLICE DISK PASS",
+    "slicequeue": "SLICE QUEUE PASS",
     "slicesync": "SLICE SYNC PASS",
     "slicelife": "SLICE LIFE PASS",
     "slicemulti": "SLICE MULTI PASS",
@@ -23,7 +24,7 @@ SLICE_APPS = {
     "sliceatom": "SLICE ATOMIC PASS",
     "prune-c": "SLICE C PASS",
 }
-SLICE_DISK = {"slicedisk": 2}
+SLICE_DISK = {"slicedisk": 2, "slicequeue": 15}
 
 
 def oracle(graph):

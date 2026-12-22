@@ -1,6 +1,10 @@
 # 龙核 LongKernel
 
-**当前 Native 内核和 SDK 均为 1.13.0，外部接口为 ABI 1.13。** 直接读 [部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
+**当前 Native 内核和 SDK 均为 1.15.0，外部接口为 ABI 1.15。** 直接读 [执行历史对象](native/sdk/HISTORY.md)、[按目标提取与增量执行](native/sdk/DERIVE.md)、[部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
+
+用 `python kernel.py run archive --prebuilt --harts 4` 看内核保留计算、销毁原分支，再凭历史 ID 取回 42。主线输入变化后，重算得到 44。用 `python kernel.py run archive-c --prebuilt` 查看独立 C 程序如何在采纳结果前释放历史。见[历史对象实验](dist/native/checks/histories.md)。
+
+用 `python kernel.py run derive --prebuilt --harts 4` 看输入从 10 变到 11 和 12 时，内核怎样决定哪些任务需要真正执行。用 `python kernel.py run reroute --prebuilt --harts 4` 看目标不变、读取地址却变了两次时，内核怎样改选依赖。两次调用都由独立 RV64 程序发起。见[实验记录](dist/native/checks/derivations.md)。
 
 用 `python kernel.py run slice --prebuilt --harts 4` 观察一个任务与主线冲突时，内核如何保留另外七个任务。在 `prefix` 实验里，同一个任务的早期进度也能留下，回到主线后从保留的寄存器和私有页继续运行。见[部分合并实验](dist/native/checks/slices.md)。
 

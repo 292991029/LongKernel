@@ -14,7 +14,7 @@ use crate::{
     trace::Record,
     versions::MARKS,
 };
-use lk::{branch::CAPACITY, event, op};
+use lk::{branch::CAPACITY, event, history as h, op};
 
 pub(super) const MAIN: usize = 1 << CAPACITY;
 pub(super) const ENTRIES: usize = 512;
@@ -30,6 +30,9 @@ const _: () = assert!(SHARED_WORDS == DIRTY_WORDS * 64);
 // overwrite without its earlier writer. Do not reinsert the earlier store
 // after that overwrite. Keep one byte witness per kind plus exact sectors.
 pub(super) const TIPS: usize = CAPACITY + 1 + MARKS;
+pub(super) const HISTORIES: usize = ((1 << h::CAPACITY) - 1) << TIPS;
+const _: () = assert!(TIPS + h::CAPACITY <= usize::BITS as usize);
+const _: () = assert!(h::MAX_ROWS * 2 + SUMMARIES < ENTRIES);
 #[derive(Clone, Copy)]
 pub(super) struct Later {
     offset_plus_one: u16,
@@ -94,6 +97,7 @@ pub(crate) struct Delta {
     pub disk_write: u16,
     pub queue_seq: usize,
     pub inherited_queue: bool,
+    pub queue_full: bool,
     pub observed: bool,
     pub ran: bool,
     pub gap: bool,
@@ -114,6 +118,7 @@ impl Delta {
         disk_write: 0,
         queue_seq: 0,
         inherited_queue: false,
+        queue_full: false,
         observed: false,
         ran: false,
         gap: false,
@@ -142,6 +147,7 @@ impl Delta {
         self.disk_write = 0;
         self.queue_seq = 0;
         self.inherited_queue = false;
+        self.queue_full = false;
         self.observed = false;
         self.ran = false;
         self.gap = false;
@@ -216,6 +222,7 @@ impl Delta {
             self.queue_seq = d.queue_seq;
             self.inherited_queue = d.inherited_queue;
         }
+        self.queue_full |= d.queue_full;
         self.observed |= d.observed;
         self.ran |= d.ran;
         self.gap |= d.gap;
@@ -365,6 +372,13 @@ impl Journal {
         last: 0,
         assigned: 0,
     };
+    fn rank(&self, i: usize, role: usize) -> u64 {
+        if role < TIPS {
+            self.images[i].at[role]
+        } else {
+            self.images[i].frozen[role - TIPS] as u64
+        }
+    }
     pub fn order(&self, tip: usize, exclude: usize) -> List {
         let role = tip.trailing_zeros() as usize;
         let mut list = List {
@@ -378,8 +392,26 @@ impl Journal {
                 list.len += 1;
             }
         }
-        list.ids[..list.len].sort_unstable_by_key(|&i| self.images[i as usize].at[role]);
+        list.ids[..list.len].sort_unstable_by_key(|&i| self.rank(i as usize, role));
         list
+    }
+    pub fn pin(&mut self, source: usize, slot: usize) {
+        let tip = 1 << (TIPS + slot);
+        debug_assert_eq!(self.others & tip, 0);
+        self.others |= tip;
+        for (n, i) in self.order(source, 0).items().enumerate() {
+            self.entries[i].seen |= tip;
+            self.images[i].frozen[slot] = n as u16;
+        }
+    }
+    pub fn commit(&mut self, published: usize) {
+        self.rewrite(0, !(MAIN | HISTORIES), 0);
+        // Publishing drains these mailboxes. No surviving mark can undo it.
+        // An older continuation of those tasks must not replay past it.
+        if published != 0 && self.others != 0 {
+            let i = self.slot(MAIN);
+            self.entries[i].delta.tasks = published;
+        }
     }
     pub fn append_order(&mut self, earlier: usize, tip: usize) {
         for i in self.order(tip, earlier).items() {
@@ -404,7 +436,7 @@ impl Journal {
             if before & sources != 0 {
                 after |= add;
             }
-            if after == 0 || after == all {
+            if after == 0 || (after == all && after & HISTORIES == 0) {
                 e.seen = 0;
                 if i >= self.base {
                     self.data.release(&mut self.images[i]);
@@ -429,7 +461,7 @@ impl Journal {
     fn compact_one(&mut self) -> bool {
         let mut sizes = [0usize; TIPS];
         for e in &self.entries[self.base..self.len] {
-            if e.seen.is_power_of_two() {
+            if e.seen & HISTORIES == 0 && e.seen.is_power_of_two() {
                 sizes[e.seen.trailing_zeros() as usize] += 1;
             }
         }
@@ -479,8 +511,19 @@ impl Journal {
         if self.compact_one() {
             return;
         }
+        // Partition complete pinned images away from the summary pass.
+        // Their keys may change, but frozen ranks and attached chains move
+        // with them. No caller may hold a borrowed row during compaction.
+        let mut end = self.len;
+        for i in (self.base..self.len).rev() {
+            if self.entries[i].seen & HISTORIES != 0 {
+                end -= 1;
+                self.entries.swap(i, end);
+                self.images.swap(i, end);
+            }
+        }
         let mut next = 0;
-        for i in 0..self.len {
+        for i in 0..end {
             if i >= self.base {
                 self.data.release(&mut self.images[i]);
             }
@@ -501,7 +544,7 @@ impl Journal {
         if next > SUMMARIES {
             // Never infer a common past from missing evidence.
             next = 0;
-            let mut live = MAIN | self.others;
+            let mut live = MAIN | (self.others & !HISTORIES);
             while live != 0 {
                 let seen = live.isolate_lowest_one();
                 live &= live - 1;
@@ -515,9 +558,20 @@ impl Journal {
                 next += 1;
             }
         }
-        self.len = next;
         self.base = next;
+        for i in end..self.len {
+            self.entries.swap(next, i);
+            self.images.swap(next, i);
+            next += 1;
+        }
+        self.len = next;
         self.last = 0;
+    }
+    pub fn reserve_replay(&mut self, rows: usize) {
+        debug_assert!(rows <= h::MAX_ROWS);
+        while self.room() < rows {
+            self.compact();
+        }
     }
     fn slot(&mut self, tip: usize) -> usize {
         if self.len == ENTRIES && self.entries[self.base..].iter().all(|e| e.seen != 0) {
@@ -541,6 +595,24 @@ impl Journal {
         self.position(i, tip);
         i
     }
+    // A derivation pins its input keys until the last real or replayed
+    // dispatch. Never compact the journal under those borrowed indices.
+    pub fn room(&self) -> usize {
+        ENTRIES - self.len
+            + self.entries[self.base..self.len]
+                .iter()
+                .filter(|e| e.seen == 0)
+                .count()
+    }
+    pub fn last_key(&self) -> Option<usize> {
+        self.last.checked_sub(1)
+    }
+    pub fn begin_reuse(&mut self, key: usize) {
+        let i = self.slot(self.target);
+        self.recording = i + 1;
+        let [old, new] = self.images.get_disjoint_mut([key, i]).unwrap();
+        self.data.share_user(old, new, &mut self.entries[i].delta);
+    }
     // Preserve reader-before-writer constraints for every surviving copy
     // of the later write. Every fork and full restore also copies this
     // information. No reference to a consumed slot remains after rewrite.
@@ -555,7 +627,7 @@ impl Journal {
                 if w.seen & earlier != 0 || w.seen & current == 0 {
                     continue;
                 }
-                let mut holders = w.seen & !seen & !current;
+                let mut holders = w.seen & !seen & !current & !HISTORIES;
                 if holders == 0 {
                     continue;
                 }
@@ -599,14 +671,14 @@ impl Journal {
                 continue;
             }
             let mut holders = if s & MAIN != 0 {
-                w & !s
+                w & !s & !HISTORIES
             } else {
                 let mut both = w & s;
                 let mut earlier = false;
                 while both != 0 {
                     let k = both.trailing_zeros() as usize;
                     both &= both - 1;
-                    if i < self.base || self.images[i].at[k] < self.images[id].at[k] {
+                    if i < self.base || self.rank(i, k) < self.rank(id, k) {
                         earlier = true;
                         break;
                     }
@@ -657,6 +729,15 @@ impl Table {
             j.assigned = 0;
         }
     }
+    // A compressed YIELD or an uninterrupted timer prefix can take
+    // many real dispatches to rebuild. Keep the preceding private row
+    // available to combine(), but charge each run's elapsed ticks once.
+    pub(super) fn continue_action(&mut self, tip: usize) {
+        let j = self.book();
+        debug_assert!(j.last != 0 && j.entries[j.last - 1].seen == tip);
+        j.target = tip;
+        j.assigned = 0;
+    }
     pub fn track_main(&mut self) {
         self.tracking(MAIN);
     }
@@ -670,7 +751,14 @@ impl Table {
         j.recording = j.slot(j.target) + 1;
         j.data.begin(g, pool, id);
     }
-    pub fn record_access(&mut self, g: &Group, a: Access) {
+    pub fn call_args(&mut self, args: [usize; 3]) {
+        if let Some(j) = self.journal.as_deref_mut() {
+            if let Some(i) = j.recording.checked_sub(1) {
+                j.images[i].args = args;
+            }
+        }
+    }
+    pub fn record_access(&mut self, g: &Group, a: Access, input: [u8; 8]) {
         let Some(j) = self.journal.as_deref_mut() else {
             return;
         };
@@ -678,7 +766,7 @@ impl Table {
             return;
         };
         j.entries[i].delta.shared(a);
-        j.data.shared(&mut j.images[i], g, a);
+        j.data.shared(&mut j.images[i], g, a, input);
     }
     pub fn finish_dispatch(&mut self, g: &Group, r: &Record, seq: usize) {
         let Some(j) = self.journal.as_deref_mut() else {
@@ -692,6 +780,7 @@ impl Table {
         d.ticks = r.end - g.elapsed;
         j.assigned += d.ticks;
         j.data.end(&mut j.images[i], g, r, d, seq);
+        debug_assert!(j.images[i].dispatches > 0);
         let same_task = j.last != 0 && j.images[i].actor == j.images[j.last - 1].actor;
         if same_task && j.images[j.last - 1].event == event::TIMER {
             // This preemption was transparent to the controller and no
@@ -742,7 +831,8 @@ impl Table {
             j.entries[i].delta.ticks += left;
         }
         j.target = 0;
-        j.last = 0;
+        // The incremental runner checks this completed row before the
+        // next tracking() resets the cursor. No dispatch is live here.
     }
     pub(super) fn mark_task(&mut self, tip: usize, tid: usize) {
         let j = self.book();

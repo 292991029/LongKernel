@@ -247,6 +247,8 @@ impl Core {
             | BRANCH
             | MERGE
             | PARTIAL_MERGE
+            | DERIVE
+            | HISTORY
             | if virtio::online() { DISK } else { 0 }
             | if self.harts > 1 {
                 HART_RACE | EARLY_STOP
@@ -337,6 +339,12 @@ impl Core {
             op::BRANCH_CTL => self.branch_ctl(x),
             op::BRANCH_MERGE => self.branch_merge(x),
             op::MERGE_INFO => self.branches.merge_info(x),
+            op::BRANCH_DERIVE => self.branch_derive(x),
+            op::DERIVE_INFO => self.branches.derive_info(x[0], x[1]),
+            op::HISTORY_CREATE => self.history_create(x),
+            op::HISTORY_INFO => self.branches.history_info(x),
+            op::HISTORY_CTL => self.branches.history_ctl(x),
+            op::HISTORY_DERIVE => self.history_derive(x),
             op::RACE => self.race(x),
             op::GUARD | op::ADAPT | op::INFER | op::GRAPH | op::CONTEXT => self.guard_begin(x, num),
             op::CONDITION => self.condition_command(x),

@@ -1,7 +1,7 @@
 # LongKernel 工程交接文档（Handoff）
 
-> 2026-12-20 更新 · **Native v1.13.0 / SDK 1.13.0 / ABI 1.13**（64 个操作号）
-> 仓库：https://github.com/292991029/LongKernel（基线提交 `d35f170` 为 `v1.2.0`）
+> 2026-12-22 更新 · **Native v1.15.0 / SDK 1.15.0 / ABI 1.15**（70 个操作号）
+> 仓库：https://github.com/292991029/LongKernel（`03dcdd8` 对应第 16 节。本轮接续第 18 节的 1.14.0 工作树）
 
 ## 1. 项目定位
 
@@ -9,8 +9,10 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
 
 - 独立 ELF 控制面与执行面分离（U 态控制器 + 最多 2 份外部工作 ELF / `LKB1`、带输入的 `LKB2` 或运行时 `LOAD`）；
 - 硬件级 COW 快照、有向 Happens-Before 因果局部回滚与事务提交（`EMIT` / `COMMIT`）；
+- 8 份执行历史各自持有冻结的记录、编号和预算。原分支销毁后，仍可按目标重建工作。
 - 8 个常驻执行分支分别拥有身份、运行现场和累计预算，可以从另一分支复制、暂停、检查、销毁或采纳。
 - 内核根据已发生的读写、同步和消息顺序判断哪些成果可以合回主线。控制程序可以查询证据和顺序，选择应用，最后显式提交。
+- 用 `BRANCH_DERIVE` 可以从一项成果向前找齐需要的计算。内核从当前主线重建，复用旧计算、派发需要重跑的任务，按现场读地址变化修订依赖。结果有独立分支 ID。
 - 在 `PARTIAL` 模式下，同一条执行分支内也能按因果关系取舍。任务可以只保留已经完成的前缀，在主线上继续运行。
 - 多核并行分叉试跑与真实 CLINT M→S IPI 早停（`RACE | FIRST | BUG`）；
 - 零插桩黑盒 64 位字级数据竞态检测（Trap-and-Emulate + 字级读写历史 + RV64A `.aq`/`.rl`）；
@@ -36,10 +38,13 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
 | **v1.11 / ABI 1.11** | 执行分支成为内核对象，新增 `BRANCH_CREATE`、`BRANCH_RUN`、`BRANCH_INFO` 和 `BRANCH_CTL`，原有 58 个操作号保留 |
 | **v1.12 / ABI 1.12** | `BRANCH_MERGE` 与 `MERGE_INFO` 支持多条执行分支的依赖判定、合并、冲突定位和兼容子集选择，保留原有 62 个操作号 |
 | **v1.13 / ABI 1.13** | 在原有 64 个操作号上增加可选的部分合并、片段状态、因果前驱和根因查询 |
+| **v1.13.1 / ABI 1.13** | 修复满队列观察、零值写入回滚与轮转锁交接，副核交还轨迹记录区，缩减派发镜像。见第 17 节 |
+| **v1.14.0 / ABI 1.14** | 新增 `BRANCH_DERIVE` 和 `DERIVE_INFO`。按目标提取、增量重算和依赖修订，见第 18 节 |
+| **v1.15.0 / ABI 1.15** | 执行历史独立于分支生存。新增 `HISTORY_CREATE`、`HISTORY_INFO`、`HISTORY_CTL`、`HISTORY_DERIVE`，见第 19 节 |
 
 ## 3. 核心模块地图
 
-当前调用示例见 [执行分支手册](../native/sdk/BRANCH.md)、[INFER 手册](../native/sdk/INFER.md)、[ADAPT 手册](../native/sdk/ADAPT.md) 和 [GUARD 手册](../native/sdk/GUARD.md)，项目中的通用运行命令见第 5 节。
+当前调用示例见 [执行历史手册](../native/sdk/HISTORY.md)、[增量执行手册](../native/sdk/DERIVE.md)、[执行分支手册](../native/sdk/BRANCH.md)、[INFER 手册](../native/sdk/INFER.md)、[ADAPT 手册](../native/sdk/ADAPT.md) 和 [GUARD 手册](../native/sdk/GUARD.md)，项目中的通用运行命令见第 5 节。
 
 - **共享底层（同时服务 0.1 与 Native，改动后须跑 `python lab.py lint`）**
   - `kernel/src/start.S`：M/S 切换、每核栈、CLINT IPI 转发 `m_ipi_trap`（`LK_HARTS` 条件编译）。
@@ -47,9 +52,11 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
   - `kernel/src/fdt.rs`：解析 `initrd`、`timebase`、`harts`、`memory`、以及 `plic@*` 与 `virtio_mmio@*`。
   - `kernel/src/uart.rs`：串口输出与关机。
 - **Native 内核（`native/src/`）**
-  - `main.rs`：入口、Hart 0 初始化 VirtIO/PLIC、64 个 ABI 操作号分发、`disk_cmd`。
+  - `main.rs`：入口、Hart 0 初始化 VirtIO/PLIC、70 个 ABI 操作号分发、`disk_cmd`。
   - `branches.rs` 负责分支表、现场切换、资源计费、整组采纳和销毁。`execute.rs` 统一收尾。`emulate.rs`、`history.rs` 和 `disk.rs` 预先计算涉及的物理页。
   - `branches/journal.rs` 维护派发归属、各现场的顺序、压缩摘要和后续覆盖证据。`branches/images.rs` 保存和回收私有块、共享操作及任务上下文。
+  - `branches/archive.rs` 管理独立历史 ID、引用、配额和查询。和字级竞态记录 `history.rs` 分开管理。
+  - `branches/derive.rs` 管理推导、试跑和清理。`derive/plan.rs` 逆向追踪输入。`derive/replay.rs` 验证旧输入、重建内核效果、处理真实陷入与依赖修订。`derive/view.rs` 保存最近一次调用的报告。
   - `branches/merge.rs` 负责收集候选、排序和查询。`merge/compare.rs` 检查冲突和方向。`merge/install.rs` 在副本上核对任务、输出、计时和等待状态，再接入实际页引用。
   - `branches/merge/partial.rs` 在主线副本上裁剪和处理死锁。`partial/flow.rs` 追踪丢失的生产者，`search.rs` 枚举候选顺序，`install.rs` 预演并接入保留的变化，`view.rs` 返回片段和原因。
   - `memory.rs`：分核页池与两类元数据页统计、COW 引用计数、SplitMix64 页哈希缓存、W^X 内核页表、ASID、`read_insn`、`ensure_shared_writable`、`read_task`/`write_task`。
@@ -73,7 +80,7 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
   - `native/sdk/build.py`：独立 C11/Rust 构建与 `LKB1`、`LKB2` 打包（支持 `--debug` 保留 DWARF）。
   - `native/tools/report.py`：纯 Python ELF64 + DWARF v4/v5 源码符号化报告（`python kernel.py report ...`）。
   - `native/probes/replay.rs` 在 U 态解释 `LKRUN1`。`native/tools/session.py`、`replay.py` 和 `causal.py` 在宿主保存镜像、核对轨迹、运行对照。
-  - `native/tools/verify.py`、`replay_test.py`、`learning_test.py`、`inference_test.py`、`graph_test.py`、`context_test.py`、`merge_test.py`、`slice_test.py`、`release_test.py` 和 `package.py` 负责 QEMU 启动审计、重放实验、打包与离线试装。
+  - `native/tools/verify.py`、`replay_test.py`、`learning_test.py`、`inference_test.py`、`graph_test.py`、`context_test.py`、`merge_test.py`、`slice_test.py`、`derive_test.py`、`release_test.py` 和 `package.py` 负责 QEMU 启动审计、重放实验、打包与离线试装。
 
 ## 4. 关键不变量与防坑清单
 
@@ -82,7 +89,7 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
 3. **`header.py` 与 `verify.py` 硬约束**：
    - `numbers.rs` 常量必须写成纯数字字面量，不要用 `1 << N`；
    - `native/sdk/README.md` 与 `native/README.md` 首行版本与 ABI 必须和 `Cargo.toml` / `numbers.rs` 一致；
-   - `native/sdk/README.md` 表格列出 64 个操作号，名称与编号需和公开头文件对应。
+   - `native/sdk/README.md` 表格列出 70 个操作号，名称与编号需和公开头文件对应。
 4. 独立包离线试装需要本地 QEMU、Rust 和 Zig 的安装缓存。Windows 首次编译 C 探针时若出现 `Unexpected`，先检查临时目录和 Zig 缓存的访问权限。
 5. **内存预算**：
    - 保留原 48 MiB 地址范围。主核有 6400 页，三个副核各 1962 页，末尾两页未分配。主核上限为 `3 × 484 + 44 + 20 + 17 × (2 + 160 + 114 + 3) = 6259` 页，余 141 页。每个副核只需容纳一个试跑组。
@@ -96,6 +103,9 @@ LongKernel 是一个面向 **RISC-V 64 位（RV64IMAC / Sv39 / Sstc / QEMU `virt
 11. 合并预览不持有页引用。应用前从最新主线重新规划，所有可能返回冲突的检查都要在转移引用前完成。硬件提交和输出交付仍由 `COMMIT` 控制。
 12. 部分合并对每个选中的事件单独更新主线归属。不能把来源的所有归属位一起迁移，否则后代会误认被舍弃的工作已经在主线。已共享的覆盖仍会切断失效生产者，旧写也不能越过这次覆盖重新生效。
 13. 保存上下文时清空私有页引用，恢复时按 64 字节块重建相应前缀。共享读写以实际顺序记录，原子访问保留读、写、获取和发布属性。未完成的存储不能写进记录。用户态可通过 `LINK` 从输出追到真正的读写派发，时钟中断可能使二者分成多行。
+14. 增量执行会暂时持有来源的记录下标。写入新行之前检查剩余空间，禁止在这期间重排记录。撤销尝试后仅保留修订输入、诊断和累计费用。只有不可变的用户访存与私有块记录可以跨代共享，内核调用必须按当前状态重建。
+15. 历史只持有日志中的行和只读序号。禁止把历史位用作分支槽下标、时序证明目标或者可写端。日志压缩同时搬移条目和镜像。历史持有的行即使已成为共同前缀，也须保持可读。
+16. 历史预算按整次正式请求结算，包含所有作废尝试的真实派发。提交消息后要记录发生变化的任务。全组重置清空历史，保留发号计数器。
 
 ## 5. 常用验证命令
 
@@ -107,15 +117,36 @@ python lab.py lint
 python kernel.py test
 python kernel.py report --harts 4 -o build/native/checker-report.md
 python kernel.py pack
+python kernel.py run archive --prebuilt --harts 4
+python kernel.py run archive-c --prebuilt
+python kernel.py run archivelife --prebuilt --harts 4
+python kernel.py run archivepool --prebuilt
+python kernel.py run archivedisk --prebuilt --fail-write 1
+python -m native.tools.derive_test --archive --full -o build/native/archive-full-1.15.0.json
+python -m docs.examples.history_trace_115
+python kernel.py run docs/examples/history_limits_115.rs --no-build --harts 4
+python kernel.py run derive --prebuilt --harts 4
+python kernel.py run derive-c --prebuilt
+python kernel.py run extract --prebuilt --harts 4
+python kernel.py run reroute --prebuilt --harts 4
+python kernel.py run derivedisk --prebuilt --harts 4 --fail-write 15
+python -m native.tools.derive_test --full -o build/native/derive-full-1.15.0.json
+python kernel.py run docs/examples/derive_routes_114.rs --no-build --harts 4 --timeout 240
+python kernel.py run docs/examples/derive_cost_114.rs --no-build --harts 1
 python kernel.py run slice --prebuilt --harts 4
 python kernel.py run prefix --prebuilt --harts 4
 python kernel.py run prune-c --prebuilt
 python kernel.py run slicedisk --prebuilt --harts 4 --fail-write 2
+python kernel.py run slicequeue --prebuilt --harts 4 --fail-write 15
+python kernel.py run history --prebuilt --harts 4
+python kernel.py run docs/examples/rollback_sweep_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
+python kernel.py run docs/examples/slice_queue_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --fail-write 15 --timeout 180
+python kernel.py run docs/examples/slice_generations_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
 python kernel.py run slicemulti --prebuilt --harts 4
 python kernel.py run docs/examples/slice_phases_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
 python kernel.py run docs/examples/slice_orders_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
 python kernel.py run docs/examples/slice_capacity_113.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
-python -m native.tools.slice_test --full -o build/native/slice-full-1.13.json
+python -m native.tools.slice_test --full -o build/native/slice-full-1.15.0.json
 python kernel.py run merge --prebuilt --harts 4
 python kernel.py run combine-c --prebuilt
 python kernel.py run mergeorder --prebuilt
@@ -124,7 +155,7 @@ python kernel.py run mergecap --prebuilt --harts 4
 python kernel.py run mergeio --prebuilt --fail-write 1
 python kernel.py run docs/examples/merge_sweep_112.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
 python kernel.py run docs/examples/merge_layers_112.rs --kernel dist/native/LongKernel-rv64.elf --harts 4 --timeout 180
-python -m native.tools.merge_test --full -o build/native/merge-all-1.13.json
+python -m native.tools.merge_test --full -o build/native/merge-full-1.15.0.json
 python kernel.py run branch --prebuilt --harts 4
 python kernel.py run budget-c --prebuilt --harts 4
 python kernel.py run branchcap --prebuilt --harts 4
@@ -160,7 +191,7 @@ python kernel.py rescue dist/native/checks/initialization.lkr --harts 4 -o build
 python kernel.py replay dist/native/checks/counterexample.lkr --harts 1
 python kernel.py analyze dist/native/checks/crash.lkr -o build/native/crash.md
 python kernel.py run overlay --prebuilt --harts 4 --fail-write 1
-python -m native.tools.replay_test --rounds 3 -o build/native/cross-boot-matrix-1.13.json
+python -m native.tools.replay_test --rounds 3 -o build/native/cross-boot-matrix-1.15.0.json
 python -m native.tools.release_test
 ```
 
@@ -411,3 +442,164 @@ python -m native.tools.release_test
 | 内核剥离镜像大小 | 197,280 B | 201,376 B | +4 KiB（1 页对齐） |
 
 验证结果：`python native/tools/header.py`、`python kernel.py fmt`、`python kernel.py lint`、`python lab.py lint` 全 0 警告；`python lab.py test` 通过（137 次运行 / 153 条命令）；`python kernel.py pack` 全量通过（**314 次基础启动、80 份外部 ELF、515 次总启动**），并刷新 `dist/LongKernel-native-1.13.0.zip`（295 文件，2,632,104 B）与 `dist/LongKernel-SDK-1.13.0.zip`（112 文件，227,814 B）。
+
+## 17. 1.13.1 的因果记录、局部恢复与内存占用（2026-12-21）
+
+[内核包](../dist/LongKernel-native-1.13.1.zip) · [独立 SDK](../dist/LongKernel-SDK-1.13.1.zip) · [部分合并语义](../native/sdk/PARTIAL.md) · [验证清单](../build/native/verification-1.13.1.json)
+
+本节以第 16 节的加固版为基线。第 15 节的验证清单记录更早的同名发行物。核对基线时以加固版内核镜像的 SHA-256 `16c2e5e8f6d31a40705ef42ec9b2bff8bbafba2dffa62f17c531726c8ee11c30` 为准。两份 1.13.0 压缩包保留。当前 `dist/native` 目录随 1.13.1 更新。
+
+### 同一份外部程序在两版内核上的结果
+
+四核下分别使用 `count` 和 `wall`。三个新断言在加固版都能触发，在 1.13.1 都通过。见[镜像和客户端摘要、串口输出](../build/native/before-after-1.13.1.json)。
+
+| 场景 | 1.13.0 加固版 | 1.13.1 |
+|---|---|---|
+| [满队列观察](../native/probes/slicequeue.rs) | 写满 8 项的任务被撤销后，另一个任务仍能把基于 `FULL` 的消息 666 带回主线。局部回滚也漏掉该任务 | `CAUSE` 报告 `DISK`，失败请求不增加扇区掩码。先前写入被裁掉时返回 `FLOW_QUEUE`，主线刷空共同队列时返回 `QUEUE`。独立消息 42、55 保留，重新执行写入时队列长度为 1 |
+| [同页独立零值写入](../native/probes/history.rs) | 按内容清理全零页会丢掉保留任务已分配的页，两个共享页的用例中 `DIGEST(0).e` 从 14 变成 12 | 用快照之后的写入者判断哪些页可以整体恢复，其余页按字回退。访问历史最后一个不同的字恢复后可以共享原页。指纹、页数、保留快照内容与直接执行一致 |
+| [轮转锁交接](../native/probes/slicesync.rs) | 两名等待者竞争时，无关任务先执行会导致 `OBSERVED`，整条和部分合并均遭拒绝 | 释放前调度器已将游标推进到当前任务的下一位。解锁与退出交接均保留任务 1 和 2，和直接执行指纹相同。新增等待者仍触发锁冲突 |
+
+`FULL` 只观察容量。两个任务可以观察同一满队列，丢弃其中一个观察也不改变后续刷新。无效地址或扇区号在检查容量前返回 `RANGE`。局部恢复沿用保守的整条磁盘队列关系，部分合并仍以派发为最细边界。没有增加系统调用，也未修改调度学习算法。
+
+### 空间和生命周期
+
+| 指标 | 1.13.0 加固版 | 1.13.1 |
+|---|---:|---:|
+| 剥离后的内核 ELF | 201,376 B | 205,472 B |
+| `.bss` | 5,909,968 B | 5,380,704 B |
+| 载入段覆盖范围（含栈） | 6,635,520 B | 6,111,232 B |
+| `__kernel_end` | `0x80654000` | `0x805d4000` |
+| 每核用于内核映射的末级页表 | 4 页 | 3 页 |
+
+- [副核交接](../native/src/parallel.rs)在发布 `DONE` 前转交整个轨迹缓冲区，下一次收到 `PREPARE` 才取回。主核环保存 1024 条。每个副核有 256 条，覆盖一次试跑最大派发数。序号仍从 1 开始。满载之后再跑 1 步和 0 步，旧尾部不可读，采纳时只接入本次实际派发。
+- [派发镜像](../native/src/branches/images.rs)用枚举保存互斥的整组锁状态或 512 字节的扇区。写完扇区立即退出时可一次释放 8 把锁并唤醒 7 个任务。各任务验证整扇区，交接后的指纹与直接执行一致。保留 512 条明细、32768 次共享访问、16384 个私有块、1024 份任务上下文，48 MiB 页池不变。
+- [共享区原子操作](../native/probes/subpage.rs)增加四字节预留的正反例。偏移 3 的单字节写入会让 SC 失败，偏移 4 的写入允许成功。没有新 LR 的下一次 SC 失败。计时器中断仍可清除预留。
+
+### 验证记录
+
+- [正式报告](../dist/native/checks/report.json)覆盖 81 份独立 ELF。322 次基础启动含 3 次预期拒绝、80 次整条合并、88 次部分合并。加原有 185 次专项与两类图各 8 次启动，共 523 次。
+- [离线试装](../build/native/release-test-1.13.1.txt)在含中文和空格的新目录中先只用 QEMU 启动，再从源码重建并跑完 523 次启动。Zig 在沙箱内冷编译 `budget.c` 报 `Unexpected`，使用本地离线缓存在沙箱外复测通过。独立 SDK 验证含 C 与 Rust 手册示例、21 个合并示例和两种图对照程序。
+- [兼容性输入](../build/native/abi-compat-1.13.1/inputs.json)与[兼容性报告](../build/native/abi-compat-1.13.1/checks/report.json)直接使用 1.13.0 加固版的 80 个原始 ELF 和归档中的调试模块，另加本轮的 `slicequeue`。全部 523 次通过。旧版 314 个基础用例的参数和顺序都保留，C 头文件与 Rust 操作号文件无变化。
+- [六任务前向图](../build/native/slice-full-1.13.1.json)在 1 至 4 核和两种时钟下分别遍历全部 32768 张图，共 262144 例，保留 376008 个任务，排除 934712 个下游任务。[四任务图](../build/native/merge-full-1.13.1.json)共 32768 例，核对 95272 条消息。[跨启动重放](../build/native/cross-boot-matrix-1.13.1.json)共 132 次匹配。
+- [局部回滚枚举](examples/rollback_sweep_113.rs)覆盖 4 种初始页分配、3 种写入模式和 63 个非空回退集合，每种配置 [756 组](../build/native/rollback-sweep-1.13.1.json)。[队列枚举](examples/slice_queue_113.rs)覆盖所有合法的起始长度及追加数量，每种配置 [45 组、180 次预览](../build/native/slice-queue-1.13.1.json)。两项均与只执行保留工作的结果比较。
+- [代数回绕](examples/slice_generations_113.rs)先留下失效写入，再用无关分支推进计数器。每种配置连续 [131072 次预览](../build/native/slice-generations-1.13.1.json)，两次越过 16 位计数范围后，独立读者仍可合入，主线在预览期间不变。
+- [前缀续跑](../build/native/slice-phases-1.13.1.json)、[三来源排列](../build/native/slice-orders-1.13.1.json)、[八分支选择](../build/native/merge-sweep-1.13.1.json)和[交叠历史](../build/native/merge-layers-1.13.1.json)的保留结果与上版对照一致。[满载实验](../build/native/slice-capacity-1.13.1.json)同时使用 8 份快照、8 个分支，覆盖 8192 字节和 128 条消息。峰值 1552 页，重置后 84 页。
+- [72 次针对性启动](../build/native/regression-1.13.1.json)重复验证队列、交接与恢复。[352 次真实时间复测](../build/native/slice-repeat-1.13.1.json)在 1 至 4 核各跑 8 轮全部 11 个部分合并示例。[80 次多核专项](../build/native/trial-repeat-1.13.1.json)覆盖 48 次反复交换与采纳、32 次试跑、竞态、取消和原子操作检查。
+
+[验证清单](../build/native/verification-1.13.1.json)收录两版内核的大小和摘要、当前两个发行包、正式报告、离线记录、兼容性输入与报告，以及 15 组共 736 次补充启动。其中 6 次故意在加固版上复现问题。附加测试、离线试装和旧客户端复测均单独计数。早期实验内核通过 `python lab.py lint` 和 `python lab.py test`，计 137 次运行、153 条命令。以上均为 QEMU `virt` 实验结果，未在实体板验证。
+
+## 18. 1.14.0 按目标提取与增量执行
+
+[SDK 调用和边界](../native/sdk/DERIVE.md) · [内核入口](../native/src/branches/derive.rs) · [独立 Rust 程序](../native/probes/derive.rs) · [独立 C 程序](../native/probes/derive.c)
+
+### 控制权与生命周期
+
+外部程序调用 `BRANCH_DERIVE(source,goal,key,detail,max_steps,budget_us)`。`PLAN` 只预览原执行的依赖。正式构建从最新主线复制工作组，在主核按原先的相对顺序处理。结果占一个普通分支槽，有新的 ID。主线和来源仍在原位。需要继续运行时按原分支接口设置预算并恢复，需要接纳时显式采纳或合并。`COMMIT` 仍是消息与设备写入的发布点。
+
+`DERIVE_INFO` 返回每个片段的原事件、复用或重做决定、遇到的首个不同字节、指向消费者的证据、目标标记与实际计费。报告不借用分支资源。删除来源和结果、采纳、合并与提交后仍可查原报告，下一次有效请求或 `RESET` 会替换它。控制器继续通过寄存器和 `ecall` 发起操作。工作任务无权执行这两个操作。
+
+### 内核所做的判断
+
+- [逆向选择](../native/src/branches/derive/plan.rs)接受整段、某次输出、某值及标签、任务正常退出、共享地址区间、成功回复或扇区。按字节找最后的生产者，追踪任务前缀、锁、捐赠、RPC、已刷入批次、队列占用与可观察时钟。一次任务派发有多个输入时全部参加选取。仅保留其中一个后继作为可查询的路径示例。
+- [正向重建](../native/src/branches/derive/replay.rs)按访问次序比较输入。同一段内读到自己的写时用本段新值。缺少原子读改写的前值时重新派发。每当读值改变或任务续接状态已改变，就通过原调度、页表和陷入路径进入 U 态执行。重做过的任务后续片段也重做。其他任务可以在输入重新相同的位置恢复复用。
+- [共享记录](../native/src/branches/images.rs)按引用计数保留只读操作链和私有块增量。任务上下文、等待关系、交接、返回值、输出编号、块缓冲和竞态证据按当前现场建立。`REUSE` 轨迹指回原事件，真实计费以 `COST` 为准。原有 512 行、32768 次共享操作、16384 个私有块与 1024 份上下文的容量不变，额外记录至多 4096 个原子前值。
+- [改变地址](../native/probes/reroute.rs)时，按目标构建会撤销本轮，用实际读集合修订依赖，重新从主线开始。步数和时间连续计费，最多 8 次修订。写地址集合或事件形状对不上、历史不够、必要任务与主线独立推进的任务重叠、资源不足等情况保守拒绝。全局轨迹、已发 ID 和累计分配计数保留失败尝试的痕迹。
+- 构建表示在当前主线之后执行选中的工作。原有写入可能覆盖主线数据。它与 `PARTIAL` 的兼容性语义不同。提取保留产生目标的整个执行前缀和随附效果，粒度受派发与合并记录限制。没有跨启动复用任意用户执行镜像的约定。
+
+### 实测边界和开销
+
+| 内核 | 1.13.1 | 1.14.0 |
+|---|---:|---:|
+| 去符号 RV64 ELF 字节数 | 205472 | 221856 |
+| `.text` 字节数 | 180224 | 196608 |
+| `.bss` 字节数 | 5380704 | 5501312 |
+| `.stack` 字节数 | 524288 | 524288 |
+| 从 `0x80000000` 起的静态映射末端 | `0x805d4000` | `0x805f6000` |
+
+内核静态范围增加 136 KiB。主核分支表仍有 8 个槽，工作页池范围仍为 48 MiB。[满载对照](../build/native/slice-capacity-1.14.0.json)同时持有 8 份快照、8 个分支、8192 字节和 128 条消息，峰值 1552 页，重置后 84 页。
+
+[计费程序](examples/derive_cost_114.rs)用任务 1 做整数除二，任务 2 读入结果后执行指定轮数的依赖运算。以任务 2 退出为目标。每组直接执行和增量执行配对 9 次，逐次比较逻辑指纹与页数。下表是单核 `count` 模式每组 9 次的中位计时单位。直接执行取 `BRANCH_RUN.f`，不含创建空分支的时间。增量执行取 `DERIVE_INFO(COST,0).d`，含选取依赖和建分支。两列都不含预先取得来源分支的成本。
+
+| 轮数 | 输入变化 | 直接执行 | 增量执行 | 增量执行实际派发 |
+|---:|---|---:|---:|---:|
+| 0 | 10 → 11 | 2352 | 6655 | 1 |
+| 2048 | 10 → 11 | 4155 | 6655 | 1 |
+| 120000 | 10 → 10 | 118087 | 6756 | 0 |
+| 120000 | 10 → 11 | 118087 | 8180 | 1 |
+| 120000 | 10 → 12 | 118087 | 124538 | 12 |
+
+[八组核数和时钟配置的记录](../build/native/derive-cost-1.14.0.json)包括全部 648 对测量。长计算能保留时可节省派发。短计算或全部重做时，检查和建分支可能更贵。`wall` 受宿主负载、翻译缓存和运行顺序影响。这组数据只反映本地 QEMU 上这个例子，未测真实硬件性能。
+
+### 额外程序
+
+- [动态读地址](examples/derive_routes_114.rs)遍历四项指针表的全部 256 种内容和 16 组入口变更。目标先读第一个位置，再由该值决定第二个位置。另有一个任务预先覆盖四个位置并发出 777，后来的盲写使这份工作可以整个略过。每种配置 4096 组中，1216 组不需修订、1152 组修订一次、1728 组修订两次。核对任务集合、修订数、输出与直接派发的逻辑指纹。[共 32768 组](../build/native/derive-routes-1.14.0.json)。
+- [跨版本工作程序](examples/derive_modules_114.rs)以 1.14 控制程序装入 1.13.1 原包的 `racer-c.elf` 和 `consumer.elf`，无需修改工作程序。相同输入时零派发即可提取。输入改变后，C 写者和 Rust 读者重新运行，输出从 1 变为 2。换用 `observer.elf` 并提供一个字节启动输入，旧程序要求读到 1，重做时的用户态异常只令新分支构建失败。[共 16 次](../build/native/derive-modules-1.14.0.json)。
+- [共同前缀](examples/derive_prefix_114.rs)先在分支发一条消息，再让主线通过采纳或整条合并拥有同一前缀。按任务内序号提取第二条，跨多次完整快照恢复再次求值。全量有冲突时，只求目标仍可成功。工作组有新进展后以整条或部分合并接收结果，依次收到 `7,99,55,66,新中间值,目标值`。[8 次启动、96 组、576 条消息](../build/native/derive-prefix-1.14.0.json)。
+
+### 直接启动与发布
+
+在已配置 QEMU 的工程目录内，以下命令直接把内核放在 `-kernel`，把外部控制程序交给 `-initrd`。入口分别是 `0x80000000` 和 `0x40000000`。两份 RV64 ELF 各自独立链接，不依赖宿主 Python 进行内核决策。
+
+```powershell
+.\.tools\qemu\qemu-system-riscv64.exe -machine virt -cpu 'rv64,sstc=true' -accel 'tcg,thread=single' -smp 4 -m 128M -bios none -nodefaults -no-reboot -display none -monitor none -nic none -serial stdio -kernel dist/native/LongKernel-rv64.elf -initrd dist/native/probes/derive.elf -icount 'shift=3,sleep=off'
+```
+
+[直启记录](../build/native/bare-derive-1.14.0.log)中，原输入为 10。再次写入 10 时全部 39 次派发可复用。改为 11 时复用 37 次、真实派发 2 次，结果仍为 42。改为 12 时复用 2 次、真实派发 37 次，结果改为 50。每轮的独立结果 55 都保留。另在[正式报告](../dist/native/checks/report.json)单核、四核 `count` 下，QEMU 对任务 5 的 `YIELD` 指令各记录 224 次实际陷入，与三轮原始执行、三轮直接对照和一轮真实重做吻合。
+
+- [Native 包](../dist/LongKernel-native-1.14.0.zip) 325 项，[独立 SDK](../dist/LongKernel-SDK-1.14.0.zip) 124 项。核对压缩包 CRC、原始文件和包内文档链接。内核和用户 ELF 均为静态链接的 RISC-V 可执行文件。正式测试共 603 次启动，其中 394 次基础启动含 72 次新增场景与 3 次预期拒绝，原有重放、恢复、学习及条件图共 185 次，三类图各另用 8 次启动。
+- [离线试装](../build/native/release-offline-1.14.0.log)在带中文与空格的新目录内通过。先只安装 QEMU 运行预编译镜像，随后从源码重建并重跑 603 次启动，最后单独编译 SDK 中的例子、手册 C 和 Rust 完整示例以及三组图对照。首次在沙箱内冷编译 `budget.c` 时 Zig 报 `Unexpected`，改用同一批本地缓存在沙箱外完成复测。
+- [兼容性输入](../build/native/abi-compat-1.14.0/inputs.json)取 1.13.1 发行包内的 81 份原始 ELF 和归档调试模块，另加 10 个新程序。[兼容性回归](../build/native/abi-compat-1.14.0/checks/report.json)通过 603 次启动。保留先前 322 个基础用例的参数与顺序。原有 C 头文件的 74 个内联函数内容不变，既有常量中只变更了 `ABI_MINOR`。原始 1.13.1 串口记录和报告仍在[上一版归档](../dist/LongKernel-native-1.13.1.zip)内。
+- [增量执行全部前向图](../build/native/derive-full-1.14.0.json)在 `count` 和 `wall`、1 至 4 核各遍历同一批 32768 种六任务拓扑。共 262144 个实例。1196856 个入选任务中，825656 个需要重做，371200 个可以完全复用。另用[216 次多线程启动](../build/native/derive-repeat-1.14.0.json)按不同顺序重复执行 9 个独立程序。该枚举只覆盖指定的前向图与计算函数。
+- [整条合并](../build/native/merge-full-1.14.0.json)共 32768 例，核对 95272 条消息。[三轮跨启动重放](../build/native/cross-boot-matrix-1.14.0.json)复核 7 份归档的 11 个场景，1 至 4 核合计 132 次匹配。
+- [局部回滚](../build/native/rollback-sweep-1.14.0.json)、[磁盘队列](../build/native/slice-queue-1.14.0.json)、[代数回绕](../build/native/slice-generations-1.14.0.json)、[前缀续跑](../build/native/slice-phases-1.14.0.json)、[三来源排列](../build/native/slice-orders-1.14.0.json)、[八分支选择](../build/native/merge-sweep-1.14.0.json)和[交叠历史](../build/native/merge-layers-1.14.0.json)的结果汇总均与 1.13.1 对应记录一致。早期实验内核通过 `python lab.py lint` 和 [`python lab.py test`](../build/native/legacy-1.14.0.log)，137 次运行、153 条命令。
+- [原部分合并全图复测](../build/native/slice-full-1.14.0.json)完成 16 次启动、262144 个图实例。保留 376008 个任务，排除 934712 个下游任务，78120 个实例无可合入工作，均与上一版一致。
+
+[1.14.0 验证清单](../build/native/verification-1.14.0.json)记录两版内核的段大小、当前内核和压缩包摘要、真实陷入计数、兼容性输入、离线试装以及 17 组补充测试的报告路径和摘要。补充测试合计 508 次启动，与正式测试、旧客户端复测、直接启动和离线试装分开计数。所有结果来自 QEMU `virt`。实体板和真实掉电行为仍未验证。
+
+## 19. 1.15.0 执行历史独立于分支
+
+### 19.1 对象语义
+
+控制程序用 [HISTORY_CREATE](../native/sdk/HISTORY.md) 保留当前有序执行记录。新对象持有自己的 ID、来源编号、冻结时的末轨迹号、任务数、行顺序和预算。原分支可以继续、被销毁或被采纳。`HISTORY_DERIVE` 返回以当前主线为基础的独立结果分支。历史可以先于结果分支释放。主核负责所有权、依赖分析、工作任务的真实派发及计费。SDK 通过 `ecall` 提供操作，宿主不参与复用判断。
+
+| 控制程序的操作 | 内核保存或释放的内容 |
+|---|---|
+| `MEASURE` | 返回当前行数、逻辑字节、原派发数、任务掩码、输出数和末轨迹号。没有占位或发号 |
+| 正式创建 | 检查各项额度后，在原日志中登记一个独立的只读观察者并保存顺序。历史 ID 从 `0x8000000000000001` 起发放 |
+| 暂停和恢复 | 暂停时仍可预览与检查。用尽构建次数的对象需要上调累计上限才能恢复正式使用 |
+| 构建 | 先用历史的剩余派发额度约束单次上限，随后使用同一套反向选取和重算逻辑。一次正式请求只扣一次次数，失败与被撤销的派发同样计费 |
+| 提交 | 释放分支和快照，历史继续持有明细。记录已发布输出的任务，避免重放越过其消息清空边界。旧历史仍能为独立任务提供证据 |
+| 释放与重置 | 删除一份历史只取消该持有者。最后一个引用消失后回收记录链。`RESET` 释放所有历史并保留本次启动的编号高水位 |
+
+### 19.2 内核实现和资源边界
+
+[对象表](../native/src/branches/archive.rs)与[分支表](../native/src/branches.rs)分别有 8 个槽。历史不持有 `Group`、任务页、共享页、访存历史页或块设备缓冲页。[日志](../native/src/branches/journal.rs)区分 17 个可变化的现场和 8 个只读历史。每行额外保存 8 个 16 位序号。压缩时先聚合未保留的单独所有者，必要时划出所有受保护的行，只汇总其余内容。记录位置变化不影响冻结顺序。预览不压缩。正式构建若需先腾出日志空间，会放弃借用的下标并重新规划。
+
+[执行镜像](../native/src/branches/images.rs)按行、访存、原子输入、上下文和 64 字节私有块的布局计量。对象按逻辑大小独立计费。全局按不同的行计费，底层数据链的更多共享不会放宽限额。192 行上限为活动工作、64 行摘要和下一次重建留下空间。其余四类辅助存储分别只允许历史占用一半。主线输入变化仍可能引发重算或拒绝。
+
+[推导入口](../native/src/branches/derive.rs)在控制程序让出 CPU 时解析一次来源。即使新读地址引发多轮修订，也只使用原先解析的历史身份。正式完成后统一结算，不依赖来源分支是否存在。`DERIVE_INFO` 保留最近一次报告，读取报告不需要任何仍有效的槽位下标。
+
+本次 RV64 链接结果的内核静态范围从 `0x80000000..0x805f6000` 变为 `0x80000000..0x805fa000`，增加 16 KiB。工作页池仍为 48 MiB。历史生命周期止于本次启动内的工作组，跨启动的反例归档仍通过原来的 [LKRUN1](../native/sdk/REPLAY.md) 路径处理。
+
+### 19.3 单独对照
+
+- [四核直启](../build/native/bare-archive-1.15.0.log)使用 QEMU 的 `-bios none`、`-kernel` 和 `-initrd` 直接加载内核和外部 ELF。样例保留 6 行共 22078 个逻辑字节。销毁来源后工作页使用量回到创建分支之前。相同输入零派发复用得到 42，修改输入后一次只准重做一步的尝试被拒绝。补足预算后得到 44。三次构建请求中两次成功，共计四次真实派发。
+- [陷入对照程序](examples/history_trace_115.rs)在一个任务内让出 64 次。销毁来源分支后分别从历史提取 0、1、8、32 次。再分两组测试主线是否修改输入并追加一次提取。[脚本](examples/history_trace_115.py)从 QEMU 机器日志按任务的让出指令地址独立统计用户态 `ecall`。[32 次启动](../build/native/history-trace-1.15.0.json)中，不改输入始终为 64 次，改输入再提取为 128 次。只统计这一条指令，复用仍要花费内核时间。
+- [额度边界程序](examples/history_limits_115.rs)分别保留 16384 个普通读、2048 个原子旧值和 8192 个私有补丁块。每一项单独达到上限时可以保留并零步复用，多一项时返回 `FULL`，已有对象和编号计数不变。[8 次启动](../build/native/history-limits-1.15.0.json)。各类上限同时生效。试用连续写入测访存上限时，`count` 模式先到达 212 行，超过行上限。因此单独测访存数量时使用连续读取。
+- [跨版本工作程序](examples/history_modules_115.rs)把 1.14 发布包里的 `racer-c.elf` 与 `consumer.elf` 或 `observer.elf` 装入 1.15 内核。创建历史后立即销毁原分支。输入相同时可以零步提取，改变输入后输出从 1 变成 2。另一组的旧工作程序在读到 2 时主动报错，候选被回收，主线不变。[16 次启动](../build/native/history-modules-1.15.0.json)。
+- [部分合并与历史](examples/history_partial_115.rs)先把独立输出 99 合回主线，销毁来源，再用历史按不同输入重算被舍弃的路径。分别在中途提交和最后一起提交，确保 99 只发布一次。另测原来的写者不能再插入已接受的后续覆盖之后。恢复到覆盖之前的完整快照后，同一历史又能零步提取旧值 66。[8 次启动](../build/native/history-partial-1.15.0.json)，每次覆盖 16 种输入和两种提交时机。
+
+用 `python -m docs.examples.history_checks_115` 可以重跑以上额度、部分合并、外部工作程序和陷入对照，共 64 次启动。脚本使用本地 1.14.0 发布包和 `python kernel.py pack` 生成的 1.15.0 镜像。报告在 `build/native`。各组实验单独计数。
+
+### 19.4 发布验证
+
+- [Native 包](../dist/LongKernel-native-1.15.0.zip) 342 项，[独立 SDK](../dist/LongKernel-SDK-1.15.0.zip) 132 项。逐项核对 CRC、工作树来源和包内 Markdown 相对链接。内核 ELF 为 231456 字节。两包只含本地文件，未上传。
+- [正式回归](../dist/native/checks/report.json)使用 97 个外部 ELF，共 651 次 QEMU 启动。434 次基础启动包含 [40 次新增历史实验](../dist/native/checks/histories.md)和 3 次预期启动拒绝。四种图对照各另用 8 次启动，其他重放、恢复和调度对照共 185 次。
+- [历史图对照](../dist/native/checks/histories.json)把 32768 张六任务前向图分配到两种计时模式与一至四核。每图创建历史、删除来源、改变主线输入、按目标构建、核对计费、释放历史并验证独立结果。149607 个入选任务实例中，103207 个需要重做，46400 个可全部复用。核对任务集合、结果和直接派发的逻辑指纹与页数。与[来源仍然存活时的结果](../dist/native/checks/derivations.json)一致。
+- [旧客户端兼容](../build/native/abi-compat-1.15.0/checks/report.json)从 [1.14.0 发布包](../dist/LongKernel-native-1.14.0.zip)取得 91 个原始 ELF 与配套调试模块，加上 6 个新程序，另跑 651 次启动。[输入摘要](../build/native/abi-compat-1.15.0/inputs.json)记录两组客户端的出处。原 394 个基础用例参数和顺序都保留，既有 76 个 C 内联函数不变。旧常量中只有 `ABI_MINOR` 改变。
+- [早期实验内核](../build/native/lab-1.15.0.log)通过 `python lab.py lint` 和 `python lab.py test`，137 次运行，153 条命令。
+- [离线重建镜像比较](../build/native/offline-images-1.15.0.json)在带空格和中文的目录中逐份比较 ELF。内核和 15 份客户程序与原包逐字节一致。另 82 份 Rust 客户程序带有源码路径，例如断言文件名。只对这 82 份程序在重编译时将源码根路径映射回原目录，[全部 82 份一致](../build/native/offline-remap-1.15.0.json)。默认编译仍会带入路径，换目录构建时不能假定所有示例文件的摘要相同。
+- [全图扩展对照](../build/native/archive-full-1.15.0.json)在 `count` 和 `wall` 两种模式、1 至 4 核的每一种组合下各遍历同样的 32768 张图。32 次启动、262144 个图实例中共选中 1196856 个任务，825656 个需要重算，371200 个完全复用。逐组核对每个任务集合、输出、逻辑指纹与页数。此处的复用比例只描述上述工作负载。
+- [离线试装](../build/native/release-offline-1.15.0.log)用本地工具缓存，在新的中文路径内先用 QEMU 运行预编译镜像，再安装离线编译器并[从源码重跑 651 次启动](../build/native/offline-tests-1.15.0.json)。用例参数及四组图对照汇总与正式回归一致。独立 SDK 的手册 C 和 Rust 完整程序、新增的五个基本探针与历史图对照也通过。沙箱内的 Zig 冷编译报 `Unexpected`，用本机同一工具链完成编译与离线验证。
+
+[验证清单](../build/native/verification-1.15.0.json)汇总内核布局、ABI 兼容、三个 651 次启动的独立回归、压缩包摘要、直启记录和补充对照。补充对照由 64 次场景实验和 32 次全图启动组成。功能与计时验证使用 QEMU `virt`，没有在实体板上验证，也没有测试真实断电原子性。

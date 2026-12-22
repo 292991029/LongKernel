@@ -12,7 +12,7 @@ typedef struct { intptr_t code; lk_word a,b,c,d,e,f; } lk_reply_t;
 typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 
 #define LK_ABI_MAJOR (1UL)
-#define LK_ABI_MINOR (13UL)
+#define LK_ABI_MINOR (15UL)
 #define LK_IMAGE (0x40000000UL)
 #define LK_SHARED (0x401e0000UL)
 #define LK_SHARED_PAGES (2UL)
@@ -86,6 +86,12 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_OP_BRANCH_CTL (0x4c3eUL)
 #define LK_OP_BRANCH_MERGE (0x4c3fUL)
 #define LK_OP_MERGE_INFO (0x4c40UL)
+#define LK_OP_BRANCH_DERIVE (0x4c41UL)
+#define LK_OP_DERIVE_INFO (0x4c42UL)
+#define LK_OP_HISTORY_CREATE (0x4c43UL)
+#define LK_OP_HISTORY_INFO (0x4c44UL)
+#define LK_OP_HISTORY_CTL (0x4c45UL)
+#define LK_OP_HISTORY_DERIVE (0x4c46UL)
 
 #define LK_FEATURE_DISPATCH (1UL)
 #define LK_FEATURE_IPC (2UL)
@@ -111,6 +117,79 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_FEATURE_BRANCH (2097152UL)
 #define LK_FEATURE_MERGE (4194304UL)
 #define LK_FEATURE_PARTIAL_MERGE (8388608UL)
+#define LK_FEATURE_DERIVE (16777216UL)
+#define LK_FEATURE_HISTORY (33554432UL)
+
+#define LK_HISTORY_CAPACITY (8UL)
+#define LK_HISTORY_ID_BIT (0x8000000000000000UL)
+#define LK_HISTORY_MAX_ROWS (192UL)
+#define LK_HISTORY_MEASURE (1UL)
+#define LK_HISTORY_SUSPEND (2UL)
+#define LK_HISTORY_STATS (0UL)
+#define LK_HISTORY_LIST (1UL)
+#define LK_HISTORY_STATUS (2UL)
+#define LK_HISTORY_LIMITS (3UL)
+#define LK_HISTORY_USAGE (4UL)
+#define LK_HISTORY_COST (5UL)
+#define LK_HISTORY_ROW (6UL)
+#define LK_HISTORY_POOL (7UL)
+#define LK_HISTORY_CAP (8UL)
+#define LK_HISTORY_PAUSE (1UL)
+#define LK_HISTORY_RESUME (2UL)
+#define LK_HISTORY_SET_LIMITS (4UL)
+#define LK_HISTORY_DROP (6UL)
+#define LK_HISTORY_READY (1UL)
+#define LK_HISTORY_PAUSED (2UL)
+#define LK_HISTORY_LIMITED (3UL)
+
+#define LK_DERIVE_ALL (0UL)
+#define LK_DERIVE_EMIT (1UL)
+#define LK_DERIVE_TASK (2UL)
+#define LK_DERIVE_MEMORY (3UL)
+#define LK_DERIVE_REPLY (4UL)
+#define LK_DERIVE_SECTOR (5UL)
+#define LK_DERIVE_VALUE (6UL)
+#define LK_DERIVE_PLAN (256UL)
+#define LK_DERIVE_MAX_STEPS (65535UL)
+#define LK_DERIVE_MAX_REPLANS (8UL)
+#define LK_DERIVE_PLANNED (1UL)
+#define LK_DERIVE_BUILT (2UL)
+#define LK_DERIVE_REFUSED (3UL)
+#define LK_DERIVE_EMPTY (4UL)
+#define LK_DERIVE_SUMMARY (0UL)
+#define LK_DERIVE_REQUEST (1UL)
+#define LK_DERIVE_TOTAL (2UL)
+#define LK_DERIVE_WORK (3UL)
+#define LK_DERIVE_ROW (4UL)
+#define LK_DERIVE_LINK (5UL)
+#define LK_DERIVE_DETAIL (6UL)
+#define LK_DERIVE_COST (7UL)
+#define LK_DERIVE_REPLANS (8UL)
+#define LK_DERIVE_REVISION (9UL)
+#define LK_DERIVE_OMITTED (0UL)
+#define LK_DERIVE_NEEDED (1UL)
+#define LK_DERIVE_STARTED (2UL)
+#define LK_DERIVE_REUSED (3UL)
+#define LK_DERIVE_REDONE (4UL)
+#define LK_DERIVE_COVERED (5UL)
+#define LK_DERIVE_GOAL (0UL)
+#define LK_DERIVE_HISTORY (1UL)
+#define LK_DERIVE_LINEAGE (2UL)
+#define LK_DERIVE_STATE (3UL)
+#define LK_DERIVE_COLLISION (4UL)
+#define LK_DERIVE_CHANGED (5UL)
+#define LK_DERIVE_CONTINUATION (6UL)
+#define LK_DERIVE_OBSERVED (7UL)
+#define LK_DERIVE_STEPS (8UL)
+#define LK_DERIVE_TIME (9UL)
+#define LK_DERIVE_SPACE (10UL)
+#define LK_DERIVE_DIVERGED (11UL)
+#define LK_DERIVE_FAULT (12UL)
+#define LK_DERIVE_MISSED (13UL)
+#define LK_DERIVE_DISK (14UL)
+#define LK_DERIVE_OVERFLOW (15UL)
+#define LK_DERIVE_PROOF (16UL)
+#define LK_DERIVE_PATH (17UL)
 
 #define LK_BRANCH_CAPACITY (8UL)
 #define LK_BRANCH_MAX_STEPS (4294967295UL)
@@ -355,6 +434,7 @@ typedef void (*lk_entry_t)(lk_word argument, lk_word task);
 #define LK_EVENT_BRANCH_ADOPT (25UL)
 #define LK_EVENT_QUOTA (26UL)
 #define LK_EVENT_BRANCH_MERGE (27UL)
+#define LK_EVENT_REUSE (28UL)
 
 #define LK_STOP_EVENT (1UL)
 #define LK_STOP_STEPS (2UL)
@@ -546,6 +626,24 @@ static inline lk_reply_t lk_branch_merge(lk_word first, lk_word second, lk_word 
 }
 static inline lk_reply_t lk_merge_info(lk_word part, lk_word index, lk_word other) {
     return lk_raw(LK_OP_MERGE_INFO,part,index,other,0,0,0);
+}
+static inline lk_reply_t lk_branch_derive(lk_word source, lk_word goal, lk_word key, lk_word detail, lk_word max_steps, lk_word budget_us) {
+    return lk_raw(LK_OP_BRANCH_DERIVE,source,goal,key,detail,max_steps,budget_us);
+}
+static inline lk_reply_t lk_derive_info(lk_word part, lk_word index) {
+    return lk_raw(LK_OP_DERIVE_INFO,part,index,0,0,0,0);
+}
+static inline lk_reply_t lk_history_create(lk_word source, lk_word rows, lk_word bytes, lk_word uses, lk_word steps, lk_word flags) {
+    return lk_raw(LK_OP_HISTORY_CREATE,source,rows,bytes,uses,steps,flags);
+}
+static inline lk_reply_t lk_history_info(lk_word id, lk_word part, lk_word index) {
+    return lk_raw(LK_OP_HISTORY_INFO,id,part,index,0,0,0);
+}
+static inline lk_reply_t lk_history_ctl(lk_word id, lk_word action, lk_word rows, lk_word bytes, lk_word uses, lk_word steps) {
+    return lk_raw(LK_OP_HISTORY_CTL,id,action,rows,bytes,uses,steps);
+}
+static inline lk_reply_t lk_history_derive(lk_word id, lk_word goal, lk_word key, lk_word detail, lk_word max_steps, lk_word budget_us) {
+    return lk_raw(LK_OP_HISTORY_DERIVE,id,goal,key,detail,max_steps,budget_us);
 }
 static inline lk_reply_t lk_follow(lk_word waiter, lk_word max_steps, lk_word budget_us) {
     return lk_raw(LK_OP_FOLLOW,waiter,max_steps,budget_us,0,0,0);

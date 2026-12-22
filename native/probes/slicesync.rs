@@ -173,6 +173,63 @@ fn donation() {
     assert_eq!(k::finish(p::PI).a, stop::FINISHED);
     post(&[42]);
 }
+extern "C" fn rr_worker(explicit: usize, id: usize) -> ! {
+    if id != 3 {
+        k::lock(0).result().unwrap();
+        if explicit != 0 {
+            k::unlock(0).result().unwrap();
+        }
+    }
+    k::exit(id)
+}
+
+fn round_robin(explicit: bool) {
+    // Cursor 5 at the fork, cursor 4 after an independent dispatch.
+    // Both handoffs start at 2 because actor 1 releases the lock.
+    for tid in 1..=5 {
+        k::spawn(rr_worker, explicit as usize, 1, 0, tid == 3 || tid == 5)
+            .result()
+            .unwrap();
+    }
+    for (tid, e) in [(1, event::LOCK), (2, event::WAIT), (4, event::WAIT)] {
+        assert_eq!(k::advance(tid, 128).c, e);
+    }
+    let id = fork(0);
+    let e = if explicit { event::UNLOCK } else { event::EXIT };
+    assert_eq!(
+        k::branch_run(id, p::RR, e, 1, k::ANY, 128)
+            .result()
+            .unwrap()
+            .a,
+        stop::EVENT
+    );
+    assert_eq!(k::branch_info(id, b::LINKS, 2, 0).b, 1);
+    k::start(3).result().unwrap();
+    assert_eq!(k::advance(3, 128).c, event::EXIT);
+    let mark = k::save().result().unwrap().a;
+
+    // A third waiter really does change the lock dependency.
+    k::start(5).result().unwrap();
+    assert_eq!(k::advance(5, 128).c, event::WAIT);
+    for flags in [0, m::PARTIAL] {
+        let plan = join(id, 0, flags);
+        assert_eq!((plan.a, plan.e & m::LOCK), (m::CONFLICT, m::LOCK));
+    }
+    k::restore(mark, 0).result().unwrap();
+    assert_eq!(
+        k::run(p::RR, e, 1, k::ANY, 128, 0).result().unwrap().a,
+        stop::EVENT
+    );
+    assert_eq!((k::links(2).b, k::links(4).d), (1, 2));
+    let reference = k::digest(0).result().unwrap();
+    k::restore(mark, 0).result().unwrap();
+    let plan = join(id, 0, 0);
+    assert_eq!((plan.a, plan.c), (m::READY, 3));
+    let actual = join(id, 0, m::PARTIAL | m::APPLY);
+    assert_eq!((actual.a, actual.c), (m::APPLIED, 3));
+    let d = k::digest(0).result().unwrap();
+    assert_eq!((d.a, d.b), (reference.a, reference.b));
+}
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
@@ -183,6 +240,10 @@ pub extern "C" fn _start() -> ! {
     assert_eq!(k::reset().a, base);
     donation();
     assert_eq!(k::reset().a, base);
-    k::println!("SLICE SYNC PASS | rpc=42 unreceived=42 lock=4 observed=blocked rank=2");
+    for explicit in [true, false] {
+        round_robin(explicit);
+        assert_eq!(k::reset().a, base);
+    }
+    k::println!("SLICE SYNC PASS | rpc=42 unreceived=42 lock=4 observed=blocked rank=2 rr=2");
     k::exit(0)
 }

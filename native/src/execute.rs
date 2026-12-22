@@ -23,6 +23,8 @@ pub struct Request {
     pub infer: bool,
     pub trial: usize,
     pub order: usize,
+    // A derivation forces one actor, preserving the source handoff policy.
+    pub derive_policy: usize,
 }
 impl Request {
     pub const EMPTY: Self = Self {
@@ -38,7 +40,18 @@ impl Request {
         infer: false,
         trial: 0,
         order: 0,
+        derive_policy: 0,
     };
+    pub fn derive(tid: usize, policy: usize, budget: usize) -> Self {
+        Self {
+            policy: policy::ONCE,
+            actor: tid,
+            steps: 1,
+            budget,
+            derive_policy: policy,
+            ..Self::EMPTY
+        }
+    }
     pub fn guarded(
         plan: usize,
         steps: usize,
@@ -208,6 +221,14 @@ impl Core {
         let r = &self.run.current;
         self.run.outcome = Reply::data(why, r.actor, r.event, r.object, self.run.steps, elapsed);
         self.branches.end_tracking(elapsed);
+        if self.run.cfg.derive_policy != 0 {
+            let reply = self.derive_next();
+            if self.run.active {
+                return self.dispatch();
+            }
+            self.run.outcome = reply;
+            return self.return_to_control();
+        }
         if self.branches.meter.id != 0 {
             self.branch_stop();
         }
@@ -310,7 +331,11 @@ impl Core {
         let mut r = Record {
             branch: self.branches.meter.id,
             actor: id,
-            policy: rec_policy,
+            policy: if c.derive_policy != 0 {
+                c.derive_policy
+            } else {
+                rec_policy
+            },
             ready,
             pc: t.frame.pc,
             donor,

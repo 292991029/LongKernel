@@ -425,6 +425,7 @@ impl Table {
     }
     pub fn forget_report(&mut self) {
         self.report.as_deref_mut().unwrap().status = 0;
+        self.derive.as_deref_mut().unwrap().forget();
     }
 }
 impl Core {
