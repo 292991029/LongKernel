@@ -2,15 +2,17 @@
 
 **当前 Native 内核和 SDK 均为 1.15.0，外部接口为 ABI 1.15。** 直接读 [执行历史对象](native/sdk/HISTORY.md)、[按目标提取与增量执行](native/sdk/DERIVE.md)、[部分合并](native/sdk/PARTIAL.md)、[分支合并](native/sdk/MERGE.md)、[执行分支](native/sdk/BRANCH.md)、[内核入口和运行方法](native/README.md)、[C 与 Rust 接口手册](native/sdk/README.md) 或 [实验记录](native/实验说明.md)。内核单独构建，任务以独立 ELF 交给它。
 
-用 `python kernel.py run archive --prebuilt --harts 4` 看内核保留计算、销毁原分支，再凭历史 ID 取回 42。主线输入变化后，重算得到 44。用 `python kernel.py run archive-c --prebuilt` 查看独立 C 程序如何在采纳结果前释放历史。见[历史对象实验](dist/native/checks/histories.md)。
+> 注：仓库仅收录源码与文档，`build/` 与 `dist/` 下的预构建镜像、界面截图及检查报告属于本地构建与运行产物（未纳入 Git）。首次在本地运行下方 `--prebuilt` 或反例命令前，请先按 [内核入口和运行方法](native/README.md) 或文末构建步骤生成本地产物。
 
-用 `python kernel.py run derive --prebuilt --harts 4` 看输入从 10 变到 11 和 12 时，内核怎样决定哪些任务需要真正执行。用 `python kernel.py run reroute --prebuilt --harts 4` 看目标不变、读取地址却变了两次时，内核怎样改选依赖。两次调用都由独立 RV64 程序发起。见[实验记录](dist/native/checks/derivations.md)。
+用 `python kernel.py run archive --prebuilt --harts 4` 看内核保留计算、销毁原分支，再凭历史 ID 取回 42。主线输入变化后，重算得到 44。用 `python kernel.py run archive-c --prebuilt` 查看独立 C 程序如何在采纳结果前释放历史。本地运行后查看生成的 `dist/native/checks/histories.md`。
 
-用 `python kernel.py run slice --prebuilt --harts 4` 观察一个任务与主线冲突时，内核如何保留另外七个任务。在 `prefix` 实验里，同一个任务的早期进度也能留下，回到主线后从保留的寄存器和私有页继续运行。见[部分合并实验](dist/native/checks/slices.md)。
+用 `python kernel.py run derive --prebuilt --harts 4` 看输入从 10 变到 11 和 12 时，内核怎样决定哪些任务需要真正执行。用 `python kernel.py run reroute --prebuilt --harts 4` 看目标不变、读取地址却变了两次时，内核怎样改选依赖。两次调用都由独立 RV64 程序发起。本地运行后查看生成的 `dist/native/checks/derivations.md`。
 
-用 `python kernel.py run merge --prebuilt --harts 4` 看内核把两条分支各自写的字节交给主线，合并后任务直接读出 42。共同祖先留下的消息只保留一次。控制程序可先查看冲突和顺序，再决定是否应用和提交。见[实验记录](dist/native/checks/merges.md)。
+用 `python kernel.py run slice --prebuilt --harts 4` 观察一个任务与主线冲突时，内核如何保留另外七个任务。在 `prefix` 实验里，同一个任务的早期进度也能留下，回到主线后从保留的寄存器和私有页继续运行。本地运行后查看生成的 `dist/native/checks/slices.md`。
 
-[CONTEXT 和 CONDITION](native/sdk/CONTEXT.md) 允许相互冲突的约束共存。内核从试验中提取每条边的适用条件，再按当前共享数据选图。使用同一个新文件连续启动四次，观察[首次组合出的依赖图](dist/native/checks/context.md)。
+用 `python kernel.py run merge --prebuilt --harts 4` 看内核把两条分支各自写的字节交给主线，合并后任务直接读出 42。共同祖先留下的消息只保留一次。控制程序可先查看冲突和顺序，再决定是否应用和提交。本地运行后查看生成的 `dist/native/checks/merges.md`。
+
+[CONTEXT 和 CONDITION](native/sdk/CONTEXT.md) 允许相互冲突的约束共存。内核从试验中提取每条边的适用条件，再按当前共享数据选图。使用同一个新文件连续启动四次，观察本地生成的 `dist/native/checks/context.md`（首次组合出的依赖图）。
 
 ```powershell
 python kernel.py run switch --prebuilt --harts 4 --conditions build/native/switch.json
@@ -19,7 +21,7 @@ python kernel.py run switch --prebuilt --harts 2 --conditions build/native/switc
 python kernel.py run switch --prebuilt --harts 3 --conditions build/native/switch.json
 ```
 
-[GRAPH 和 GRAPH_INFO](native/sdk/GRAPH.md) 把已学到的写入与读取关系组合成依赖图。A → B → C → A 形成环时，内核自己选择要暂时放开的边，逐个试跑并做读值对照。用一个新文件连续运行下面三次，观察[保留分歧、淘汰一条规则、直接按图调度](dist/native/checks/graph.md)。
+[GRAPH 和 GRAPH_INFO](native/sdk/GRAPH.md) 把已学到的写入与读取关系组合成依赖图。A → B → C → A 形成环时，内核自己选择要暂时放开的边，逐个试跑并做读值对照。用一个新文件连续运行下面三次，观察本地生成的 `dist/native/checks/graph.md`（保留分歧、淘汰一条规则、直接按图调度）。
 
 ```powershell
 python kernel.py run knot --prebuilt --harts 4 --rules build/native/knot.json
@@ -27,21 +29,21 @@ python kernel.py run knot --prebuilt --harts 1 --rules build/native/knot.json
 python kernel.py run knot --prebuilt --harts 2 --rules build/native/knot.json
 ```
 
-[INFER 和 RULE](native/sdk/INFER.md) 让内核从失败、成功和一次隔离对照中推断“先写入再读取”的约束。下面两次启动会改变任务编号和优先级。使用新的 JSON 路径，看看[同一条规则如何适配四种布局](dist/native/checks/inference.md)。
+[INFER 和 RULE](native/sdk/INFER.md) 让内核从失败、成功和一次隔离对照中推断“先写入再读取”的约束。下面两次启动会改变任务编号和优先级。使用新的 JSON 路径，查看本地生成的 `dist/native/checks/inference.md`（同一条规则如何适配四种布局）。
 
 ```powershell
 python kernel.py run precedence --prebuilt --harts 4 --rules build/native/precedence.json
 python kernel.py run precedence --prebuilt --harts 1 --rules build/native/precedence.json
 ```
 
-[ADAPT 和 HINT](native/sdk/ADAPT.md) 让内核记住上次通过的调度顺序。下次在第一次派发之前就试它，猜错会回滚。用新文件启动四核，再带同一份经验启动单核，可以对照[两次启动的实测结果](dist/native/checks/learning.md)。
+[ADAPT 和 HINT](native/sdk/ADAPT.md) 让内核记住上次通过的调度顺序。下次在第一次派发之前就试它，猜错会回滚。用新文件启动四核，再带同一份经验启动单核，可对照本地生成的 `dist/native/checks/learning.md`（两次启动的实测结果）。
 
 ```powershell
 python kernel.py run relay --prebuilt --harts 4 --hints build/native/relay.json
 python kernel.py run relay --prebuilt --harts 1 --hints build/native/relay.json
 ```
 
-用 [GUARD 和 ATTEMPT](native/sdk/GUARD.md) 可以让内核在指定的执行区间里自动回滚、换序并采纳通过的分支。先跑 `resume` 看活任务如何接着执行，再用 `rescue` 对照[归档中的锁环与竞态](dist/native/checks/recovery.md)。
+用 [GUARD 和 ATTEMPT](native/sdk/GUARD.md) 可以让内核在指定的执行区间里自动回滚、换序并采纳通过的分支。先跑 `resume` 看活任务如何接着执行，再用 `rescue` 对照本地生成的 `dist/native/checks/recovery.md`（归档中的锁环与竞态）。
 
 ```powershell
 python kernel.py run resume --prebuilt --harts 4
@@ -69,7 +71,7 @@ python kernel.py run bridge --module foreign-c --module foreign --harts 4 --preb
 
 **在这台 Windows 电脑上，直接双击 [启动龙核.cmd](启动龙核.cmd)。** 它会离线构建，启动一台 128 MiB、单核、无盘、无网卡的 QEMU 虚拟机。退出窗口就会关闭本次虚拟机。**内存文件、手动存档和进程状态都会随关机消失。** “导出记录”只保存实验数据，不保存虚拟机。
 
-![用 11 次分支实验寻找最晚切换点](build/ui/rescue.png)
+> 本地运行 `python lab.py ui --offscreen-test` 或在图形界面中执行“找最晚切换点”后，会在本地 `build/ui/rescue.png` 生成 11 次分支实验截图。
 
 ## 先玩三分钟
 
@@ -89,7 +91,7 @@ python kernel.py run bridge --module foreign-c --module foreign --harts 4 --preb
 | 去掉实验台 | [精简内核.cmd](精简内核.cmd) | `LongCore` 直接执行独立的 `LongDesk.bin`，提示符 `desk>` |
 | 同一个精简内核，换一个上层程序 | `python lab.py pulse` | `LongCore` 载入 `Pulse.bin`，数 5 个时钟节拍并关机 |
 
-两份内核共享 [启动汇编](kernel/src/start.S)、[页表](kernel/src/memory.rs)、[调度](kernel/src/task.rs)和[进程通信与恢复](kernel/src/desk.rs)。精简版的 [入口](kernel/src/core.rs) 没有实验菜单。解析 `put`、管理文件的是 [LongDesk](desk/src/files.rs)。[Pulse](desk/src/pulse.rs) 只用时钟页、串口输出和关机调用。对照看 [同一份精简内核的两段原始启动记录](build/sweep/core.txt)。
+两份内核共享 [启动汇编](kernel/src/start.S)、[页表](kernel/src/memory.rs)、[调度](kernel/src/task.rs)和[进程通信与恢复](kernel/src/desk.rs)。精简版的 [入口](kernel/src/core.rs) 没有实验菜单。解析 `put`、管理文件的是 [LongDesk](desk/src/files.rs)。[Pulse](desk/src/pulse.rs) 只用时钟页、串口输出和关机调用。运行 `python lab.py sweep` 后可对照本地生成的 `build/sweep/core.txt`（同一份精简内核的两段原始启动记录）。
 
 想读原理可以先看 [内核和系统到底差在哪](docs/内核设计.md)，实测数据见 [实验记录](docs/实验记录.md)。
 
@@ -134,7 +136,7 @@ python lab.py pack
 ```
 
 - 日常用 `python lab.py smoke` 快速启动。加 `--no-build` 可复用上次编译结果。
-- `explore` 生成 [11 个切换点的 CSV](build/rescue/results.csv)。`inspect` 在 QEMU 外侧记录指令翻译和中断，见 [观察摘要](build/observed/result.json)。
+- `explore` 生成 11 个切换点的 CSV（`build/rescue/results.csv`）。`inspect` 在 QEMU 外侧记录指令翻译和中断，见 观察摘要（`build/observed/result.json`）。
 - `test`、`sweep` 和 `ui --offscreen-test` 由 Windows 端检验串口与界面。`lint` 运行 Rust Clippy。`pack` 会生成并实际启动去掉调试符号的镜像，再写出 `dist/LongKernel-0.1.0.zip`。
 - 已导出的时间线放在 `build/captures`。`build/sweep`、`build/ui` 等目录是可重新生成的测试输出。
 
