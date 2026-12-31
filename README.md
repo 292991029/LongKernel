@@ -119,6 +119,8 @@ python kernel.py run bridge --module foreign-c --module foreign --harts 4 --preb
 
 ## 开发与复现
 
+Native RV64 在 GitHub Actions 上使用 Windows x64 干净检出复验。复现命令和覆盖边界见 [CI 与复现说明](docs/CI.md)。
+
 所有命令都在项目根目录运行。本机已有所需环境。程序默认使用项目里的 `.tools`，不会改系统 PATH，也不会安装启动项。
 
 ```powershell
