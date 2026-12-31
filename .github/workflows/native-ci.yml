@@ -1,0 +1,47 @@
+name: Native RV64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install pinned portable toolchain
+        run: python tools/setup.py --with-c
+      - name: Build and verify the native kernel and SDK
+        run: python kernel.py test
+      - name: Boot a standalone client through the public CLI
+        shell: pwsh
+        run: |
+          $output = & python kernel.py run native/probes/hello.rs --no-build --harts 1
+          $exit = $LASTEXITCODE
+          $output | Write-Output
+          if ($exit -ne 0) { exit $exit }
+          if (($output -join "`n") -notmatch '(?m)^HELLO PASS\s*$') {
+            throw "Guest did not report HELLO PASS"
+          }
+      - name: Preserve verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-verification-${{ github.run_id }}
+          path: |
+            build/native/checks/report.json
+            build/native/checks/transcript.txt
+          if-no-files-found: warn
